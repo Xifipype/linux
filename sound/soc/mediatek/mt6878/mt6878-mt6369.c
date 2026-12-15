@@ -60,6 +60,10 @@ SND_SOC_DAILINK_DEFS(i2s_out4,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+static struct snd_soc_dai_link_component i2s_out4_spk_codecs[] = {
+	COMP_CODEC(NULL, "tfa9873-hifi"),
+};
+
 /*
  * MTKAIF RX phase calibration between the MT6878 AFE and the MT6369 codec.
  * The AFE sends a synchronizer pulse while the codec sweeps its RX delay; the
@@ -272,7 +276,7 @@ static struct snd_soc_card mt6878_mt6369_card = {
 static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6878_mt6369_card;
-	struct device_node *platform_node, *codec_node;
+	struct device_node *platform_node, *codec_node, *spk_codec_node;
 	struct snd_soc_dai_link *dai_link;
 	int ret, i, num_amps;
 
@@ -299,9 +303,25 @@ static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 	}
 
 	for_each_card_prelinks(card, i, dai_link) {
-		if (dai_link->codecs->name)
+		if (!dai_link->num_codecs || dai_link->codecs->name ||
+		    !dai_link->codecs->dai_name ||
+		    strcmp(dai_link->codecs->dai_name, "mt6369-snd-codec-aif1"))
 			continue;
 		dai_link->codecs->of_node = codec_node;
+	}
+
+	spk_codec_node = of_parse_phandle(pdev->dev.of_node,
+					  "mediatek,speaker-codec", 0);
+	if (spk_codec_node) {
+		i2s_out4_spk_codecs[0].name = NULL;
+		i2s_out4_spk_codecs[0].of_node = spk_codec_node;
+		i2s_out4_spk_codecs[0].dai_name = "tfa9873-hifi";
+		for_each_card_prelinks(card, i, dai_link) {
+			if (strcmp(dai_link->name, "I2SOUT4 BE"))
+				continue;
+			dai_link->codecs = i2s_out4_spk_codecs;
+			dai_link->num_codecs = ARRAY_SIZE(i2s_out4_spk_codecs);
+		}
 	}
 
 	/* Attach the external speaker amplifiers, if any, as aux components. */
@@ -324,6 +344,7 @@ static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 
 	for (i = 0; i < num_amps; i++)
 		of_node_put(mt6878_mt6369_spk_amps[i].dlc.of_node);
+	of_node_put(spk_codec_node);
 	of_node_put(codec_node);
 put_platform_node:
 	of_node_put(platform_node);

@@ -125,6 +125,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6878[] = {
 					MT6878_TOP_AXI_PROT_EN_MMSYS_CLR_0,
 					MT6878_TOP_AXI_PROT_EN_MMSYS_STA_0),
 		},
+		.caps = MTK_SCPD_ALWAYS_ON,
 	},
 	/* Camera subsystem: CAM_VCORE (below MM_INFRA) feeds CAM_MAIN */
 	[MT6878_POWER_DOMAIN_CAM_VCORE] = {

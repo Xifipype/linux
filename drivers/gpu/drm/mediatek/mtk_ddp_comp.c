@@ -47,6 +47,7 @@
 #define DSC_BYPASS				BIT(4)
 #define DSC_UFOE_SEL				BIT(16)
 #define DSC_CON_DEFAULT				0x80
+#define DISP_REG_DSC_SPR			0x0014
 #define DISP_REG_DSC_PIC_W			0x0018
 #define DISP_REG_DSC_PIC_H			0x001c
 #define DISP_REG_DSC_SLICE_W			0x0020
@@ -263,13 +264,12 @@ static void mtk_dsc_encoder_config(struct mtk_ddp_comp_dev *priv,
 #define DSC_W(off, v) mtk_ddp_write_relaxed(cmdq_pkt, v, &priv->cmdq_reg, \
 					     priv->regs, off)
 
+	DSC_W(DISP_REG_DSC_SPR, 0);
 	if (priv->dsc_data->obuf && pic_w < 1440)
 		DSC_W(DISP_REG_DSC_OBUF, priv->dsc_data->obuf);
 	DSC_W(DISP_REG_DSC_ENC_WIDTH, pic_w << 16 | slice_w);
-	/* leave DSC_EN to start/stop */
-	mtk_ddp_write_mask(cmdq_pkt, DSC_CON_DEFAULT | DSC_UFOE_SEL,
-			   &priv->cmdq_reg, priv->regs, DISP_REG_DSC_CON,
-			   GENMASK(31, 1));
+	/* disable DSC_EN while programming DSC registers (mtk_dsc_start enables it) */
+	DSC_W(DISP_REG_DSC_CON, DSC_CON_DEFAULT | DSC_UFOE_SEL);
 	DSC_W(DISP_REG_DSC_PIC_W, (group_w * slices - 1) << 16 | pic_w);
 	DSC_W(DISP_REG_DSC_PIC_H, (slices_per_col * slice_h - 1) << 16 | (h - 1));
 	DSC_W(DISP_REG_DSC_SLICE_W, (group_w - 1) << 16 | slice_w);
@@ -278,14 +278,12 @@ static void mtk_dsc_encoder_config(struct mtk_ddp_comp_dev *priv,
 	DSC_W(DISP_REG_DSC_CHUNK_SIZE, out_w << 16 | chunk);
 	DSC_W(DISP_REG_DSC_PAD, out_w * 3 - chunk * slices);
 	DSC_W(DISP_REG_DSC_BUF_SIZE, chunk * slice_h);
-	/* the DSI buffers the compressed stream: no initial delay lines */
-	val = slices > 1 ? DSC_SLICE_MODE : 0;
-	mtk_ddp_write_mask(cmdq_pkt, val, &priv->cmdq_reg, priv->regs,
-			   DISP_REG_DSC_MODE, GENMASK(15, 0));
+	/* match MT6878 LK DSC_MODE (0x00010001: bit 16 + DSC_SLICE_MODE) */
+	val = 0x00010000 | (slices > 1 ? DSC_SLICE_MODE : 0);
+	DSC_W(DISP_REG_DSC_MODE, val);
 	/* vendor values, bits [3:0] are the flatness threshold 2 << (bpc - 8) */
 	DSC_W(DISP_REG_DSC_CFG, dsc->bits_per_component == 8 ? 0x22 : 0x828);
-	mtk_ddp_write_mask(cmdq_pkt, DSC_CKSM_CAL_EN, &priv->cmdq_reg, priv->regs,
-			   DISP_REG_DSC_DBG_CON, DSC_CKSM_CAL_EN);
+	DSC_W(DISP_REG_DSC_DBG_CON, 0);
 	mtk_ddp_write_mask(cmdq_pkt, DSC_SHADOW_VER_1_1, &priv->cmdq_reg,
 			   priv->regs, DISP_REG_DSC_SHADOW, DSC_SHADOW_VER_MASK);
 
@@ -367,17 +365,22 @@ static void mtk_dsc_start(struct device *dev)
 				   DSC_FORCE_COMMIT | DSC_BYPASS_SHADOW);
 	/* write with mask to reserve the value set in mtk_dsc_config */
 	mtk_ddp_write_mask(NULL, DSC_EN, &priv->cmdq_reg, priv->regs, DISP_REG_DSC_CON, DSC_EN);
+	dev_info(dev,
+		 "dsc_start: con=0x%x mode=0x%x picw=0x%x pich=0x%x chunk=0x%x pps0=0x%x shadow=0x%x\n",
+		 readl(priv->regs + DISP_REG_DSC_CON),
+		 readl(priv->regs + DISP_REG_DSC_MODE),
+		 readl(priv->regs + DISP_REG_DSC_PIC_W),
+		 readl(priv->regs + DISP_REG_DSC_PIC_H),
+		 readl(priv->regs + DISP_REG_DSC_CHUNK_SIZE),
+		 readl(priv->regs + DISP_REG_DSC_PPS(0)),
+		 priv->dsc_data ? readl(priv->regs + priv->dsc_data->shadow_ctrl) : 0);
 }
 
 static void mtk_dsc_stop(struct device *dev)
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
 
-	if (priv->dsc_data)
-		mtk_ddp_write_mask(NULL, 0, &priv->cmdq_reg, priv->regs,
-				   DISP_REG_DSC_CON, DSC_EN);
-	else
-		writel_relaxed(0x0, priv->regs + DISP_REG_DSC_CON);
+	writel_relaxed(0x0, priv->regs + DISP_REG_DSC_CON);
 }
 
 /*

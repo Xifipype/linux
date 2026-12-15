@@ -145,6 +145,9 @@ static const struct snd_soc_dapm_widget mtk_dai_i2sout4_widgets[] = {
 	SND_SOC_DAPM_SUPPLY_S("I2SOUT4 Enable", SUPPLY_SEQ_I2S_EN,
 			      ETDM_OUT4_CON0, ETDM_OUT_CON0_EN_SFT, 0,
 			      NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("I2SIN4 Enable", SUPPLY_SEQ_I2S_EN,
+			      ETDM_IN4_CON0, ETDM_IN_CON0_EN_SFT, 0,
+			      NULL, 0),
 };
 
 static const struct snd_soc_dapm_route mtk_dai_i2sout4_routes[] = {
@@ -155,7 +158,9 @@ static const struct snd_soc_dapm_route mtk_dai_i2sout4_routes[] = {
 	{"I2SOUT4", NULL, "I2SOUT4_CH2"},
 
 	{"I2SOUT4", NULL, "I2SOUT4 Enable"},
+	{"I2SOUT4", NULL, "I2SIN4 Enable"},
 	{"I2SOUT4 Enable", NULL, "I2SOUT4 CLK"},
+	{"I2SIN4 Enable", NULL, "I2SOUT4 CLK"},
 };
 
 /* dai ops */
@@ -235,10 +240,45 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 			   ETDM_OUT_CON0_WORD_LENGTH_SFT,
 			   word_length << ETDM_OUT_CON0_WORD_LENGTH_SFT);
 
-	/* COWORK: ETDM_OUT4 is its own master (slave sel = 0) */
+	/* COWORK: ETDM_OUT4 master -> ETDM_IN4 synced slave (drives BCK/LRCK pads) */
 	regmap_update_bits(afe->regmap, ETDM_4_7_COWORK_CON0,
-			   ETDM_OUT4_SLAVE_SEL_MASK << ETDM_OUT4_SLAVE_SEL_SFT,
-			   0x0 << ETDM_OUT4_SLAVE_SEL_SFT);
+			   (ETDM_OUT4_SLAVE_SEL_MASK << ETDM_OUT4_SLAVE_SEL_SFT) |
+			   (ETDM_IN4_SLAVE_SEL_MASK << ETDM_IN4_SLAVE_SEL_SFT),
+			   (0x0 << ETDM_OUT4_SLAVE_SEL_SFT) |
+			   (ETDM_SLAVE_SEL_ETDMOUT4_MASTER << ETDM_IN4_SLAVE_SEL_SFT));
+
+	/* Configure companion ETDM_IN4 (shares GPIO42/43 BCK/LRCK pads) */
+	regmap_update_bits(afe->regmap, ETDM_IN4_CON1,
+			   (ETDM_IN_CON1_INITIAL_COUNT_MASK << ETDM_IN_CON1_INITIAL_COUNT_SFT) |
+			   (ETDM_IN_CON1_INITIAL_POINT_MASK << ETDM_IN_CON1_INITIAL_POINT_SFT) |
+			   BIT(ETDM_IN_CON1_LRCK_RESET_SFT),
+			   (0x5 << ETDM_IN_CON1_INITIAL_COUNT_SFT) |
+			   (0x4 << ETDM_IN_CON1_INITIAL_POINT_SFT) |
+			   BIT(ETDM_IN_CON1_LRCK_RESET_SFT));
+	regmap_update_bits(afe->regmap, ETDM_IN4_CON2,
+			   (ETDM_IN_CON2_CLOCK_SOURCE_MASK << ETDM_IN_CON2_CLOCK_SOURCE_SFT) |
+			   BIT(ETDM_IN_CON2_CK_EN_SEL_AUTO_SFT),
+			   (ETDM_CLK_SOURCE_APLL << ETDM_IN_CON2_CLOCK_SOURCE_SFT) |
+			   BIT(ETDM_IN_CON2_CK_EN_SEL_AUTO_SFT));
+	regmap_update_bits(afe->regmap, ETDM_IN4_CON3,
+			   ETDM_IN_CON3_FS_TIMING_MASK << ETDM_IN_CON3_FS_TIMING_SFT,
+			   ETDM_RATE_48K << ETDM_IN_CON3_FS_TIMING_SFT);
+	regmap_update_bits(afe->regmap, ETDM_IN4_CON4,
+			   ETDM_IN_CON4_RELATCH_EN_MASK << ETDM_IN_CON4_RELATCH_EN_SFT,
+			   ETDM_CONN_48K << ETDM_IN_CON4_RELATCH_EN_SFT);
+	regmap_update_bits(afe->regmap, ETDM_IN4_CON0,
+			   BIT(ETDM_IN_CON0_SYNC_MODE_SFT) |
+			   (ETDM_IN_CON0_FMT_MASK << ETDM_IN_CON0_FMT_SFT) |
+			   (ETDM_IN_CON0_BIT_LENGTH_MASK << ETDM_IN_CON0_BIT_LENGTH_SFT) |
+			   (ETDM_IN_CON0_WORD_LENGTH_MASK << ETDM_IN_CON0_WORD_LENGTH_SFT) |
+			   (ETDM_IN_CON0_CH_NUM_MASK << ETDM_IN_CON0_CH_NUM_SFT) |
+			   (ETDM_IN_CON0_RELATCH_DOMAIN_MASK << ETDM_IN_CON0_RELATCH_DOMAIN_SFT),
+			   BIT(ETDM_IN_CON0_SYNC_MODE_SFT) |
+			   (0x0 << ETDM_IN_CON0_FMT_SFT) |
+			   (bit_length << ETDM_IN_CON0_BIT_LENGTH_SFT) |
+			   (word_length << ETDM_IN_CON0_WORD_LENGTH_SFT) |
+			   (ch_num << ETDM_IN_CON0_CH_NUM_SFT) |
+			   (ETDM_RELATCH_SEL_APLL << ETDM_IN_CON0_RELATCH_DOMAIN_SFT));
 
 	/* I2S4 pad-top: enable the pad clock, park the output BCK latch edge */
 	regmap_update_bits(afe->regmap, AUD_TOP_CFG_VLP_RG,

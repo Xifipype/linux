@@ -75,10 +75,12 @@ static const struct regulator_ops mt6369_ldo_ops = {
  */
 static int mt6369_vmch_enable(struct regulator_dev *rdev)
 {
+	unsigned int pol = of_property_read_bool(rdev->dev.of_node, "mediatek,eint-active-low")
+			   ? 0 : MT6369_VMCH_EINT_POL;
 	int ret;
 
 	ret = regmap_update_bits(rdev->regmap, MT6369_LDO_VMCH_EINT,
-				 MT6369_VMCH_EINT_POL, MT6369_VMCH_EINT_POL);
+				 MT6369_VMCH_EINT_POL, pol);
 	if (ret)
 		return ret;
 

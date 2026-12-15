@@ -109,6 +109,9 @@
 #define CKGEN_COEX_0_SET		0x12064
 #define CKGEN_COEX_1_SET		0x12074
 
+/* conn_therm_ctl */
+#define CONN_THERM_AADDR		0x40018
+
 /* conn_afe_ctl */
 #define AFE_RG_DIG_EN_01		0x41000
 #define AFE_RG_DIG_EN_02		0x41004
@@ -137,6 +140,7 @@
 #define SYSRAM_CMDBT_FETCH		0x18050200
 #define SYSRAM_A_DIE_CHIP_ID		0x53800
 #define SYSRAM_A_DIE_EFUSE(n)		(0x53804 + 4 * (n))
+#define SYSRAM_A_DIE_EFUSE_HI(n)	(0x53848 + 4 * ((n) - 4))
 #define SYSRAM_D_DIE_EFUSE		0x53820
 #define SYSRAM_RADIO_STATUS		0x53834
 #define SYSRAM_CLOCK_TYPE		0x5383c
@@ -191,7 +195,20 @@
 #define ADIE_WAKEUPSLEEP_PON_OFF	0xffc
 
 #define ADIE_ID_MT6637			0x6637
+#define ADIE_ID_MT6631			0x6631
 #define ADIE_HW_VER_E2			0x8a01
+
+/* A-die (MT6631) TOP registers */
+#define ADIE6631_RG_0X000		0x000
+#define ADIE6631_CHIP_ID		0x024
+#define ADIE6631_RG_0X080		0x080
+#define ADIE6631_RG_0X0C8		0x0c8
+#define ADIE6631_RG_0X0CC		0x0cc
+#define ADIE6631_EFUSE_CTRL		0x100
+#define ADIE6631_EFUSE_RDATA(n)		(0x11c + 4 * (n))
+#define ADIE6631_RG_WF_CLK_EN		0xa04
+#define ADIE6631_RG_BT_CLK_EN		0xa08
+#define ADIE6631_RG_TOP_CLK_EN		0xa10
 
 #define CONN_HW_VER_MT6878		0x02050401
 
@@ -347,6 +364,7 @@ struct mtk_connsys {
 	/* Serializes RF SPI accesses, taken with the RF SPI HW semaphore held */
 	spinlock_t spi_lock;
 	u32 adie_id;
+	bool is_mt6631;
 };
 
 static u32 cs_rr(struct mtk_connsys *cs, u32 reg)
@@ -533,6 +551,19 @@ static void mtk_connsys_ddie_cfg(struct mtk_connsys *cs)
 /* A-die register addresses used by the conn_infra sleep controller */
 static void mtk_connsys_wt_slp_cfg(struct mtk_connsys *cs)
 {
+	if (cs->is_mt6631) {
+		cs_rmw(cs, WB_WF_CK_ADDR, 0x0fff0fff, 0x0fff0a04);
+		cs_rmw(cs, WB_WF_WAKE_ADDR, 0x0fff0fff, 0x0fff0080);
+		cs_rmw(cs, WB_WF_ZPS_ADDR, 0x0fff0fff, 0x0fff0fff);
+		cs_rmw(cs, WB_BT_CK_ADDR, 0xfff, 0xa08);
+		cs_rmw(cs, WB_BT_WAKE_ADDR, 0xfff, 0x084);
+		cs_rmw(cs, WB_TOP_CK_ADDR, 0xfff, 0xa10);
+		cs_rmw(cs, WB_GPS_CK_ADDR, 0x0fff0fff, 0x0fff0a0c);
+		cs_rmw(cs, WB_WF_B0_CMD_ADDR, 0xfff, 0xfff);
+		cs_rmw(cs, WB_WF_B1_CMD_ADDR, 0xfff, 0xfff);
+		return;
+	}
+
 	cs_rmw(cs, WB_WF_CK_ADDR, 0x0fff0fff, 0x0af40a04);
 	cs_rmw(cs, WB_WF_WAKE_ADDR, 0x0fff0fff, 0x00a00090);
 	cs_rmw(cs, WB_WF_ZPS_ADDR, 0x0fff0fff, 0x009c008c);
@@ -639,8 +670,91 @@ static const struct mtk_connsys_adie_reg mt6637_part3[] = {
 	{ ADIE_WF1_TOP_01, 0x000e401a },
 };
 
+static int mtk_connsys_adie6631_cfg_locked(struct mtk_connsys *cs)
+{
+	u32 efuse_valid = 0, efuse[8] = { 0 };
+	u32 bt_rcal_w;
+	int i, ret;
+
+	cs_set(cs, CONN_CFG_ON_ADIE_CTL, ADIE_RSTB);
+
+	ret = mtk_connsys_spi_read(cs, CONNSYS_SPI_TOP, ADIE6631_CHIP_ID, &cs->adie_id);
+	if (ret)
+		return ret;
+
+	if ((cs->adie_id >> 16) != ADIE_ID_MT6631) {
+		dev_err(cs->dev, "Unsupported MT6631 A-die 0x%08x\n", cs->adie_id);
+		return -ENODEV;
+	}
+	cs_wr(cs, SYSRAM_A_DIE_CHIP_ID, cs->adie_id);
+
+	/* Read 8 words of MT6631 A-die eFuse into conn_infra sysram */
+	mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_EFUSE_CTRL, 0x4);
+	udelay(20);
+	mtk_connsys_spi_read(cs, CONNSYS_SPI_TOP, ADIE6631_EFUSE_CTRL, &efuse_valid);
+	if (efuse_valid & BIT(0)) {
+		for (i = 0; i < 8; i++) {
+			ret = mtk_connsys_spi_read(cs, CONNSYS_SPI_TOP,
+						   ADIE6631_EFUSE_RDATA(i), &efuse[i]);
+			if (ret)
+				return ret;
+			if (i < 4)
+				cs_wr(cs, SYSRAM_A_DIE_EFUSE(i), efuse[i]);
+			else
+				cs_wr(cs, SYSRAM_A_DIE_EFUSE_HI(i), efuse[i]);
+		}
+	} else {
+		dev_warn(cs->dev, "MT6631 A-die efuse is not valid\n");
+	}
+
+	/* MT6631 A-die PART2 init sequence (from MT6878 conninfra) */
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_WF_CLK_EN, 0xffffffff);
+	if (ret)
+		return ret;
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_0X000, 0xffffffff);
+	if (ret)
+		return ret;
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_0X080, 0xffffffff);
+	if (ret)
+		return ret;
+	udelay(150);
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_0X0CC, 0x80);
+	if (ret)
+		return ret;
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_0X080, 0x0);
+	if (ret)
+		return ret;
+	udelay(60);
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_WF_CLK_EN, 0x0);
+	if (ret)
+		return ret;
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_0X0C8, 0x64d34700);
+	if (ret)
+		return ret;
+	ret = mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_TOP_CLK_EN, 0x0);
+	if (ret)
+		return ret;
+
+	cs_wr(cs, CONN_THERM_AADDR, 0x50b05a10);
+
+	/* Write BT RCAL calibration from eFuse */
+	if (((efuse[0] >> 31) == 0) || ((efuse[2] >> 31) == 1))
+		bt_rcal_w = 0xa8;
+	else
+		bt_rcal_w = ((efuse[0] >> 27) & 0xf) | 0xa0;
+	mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_BT_CLK_EN, 0xffffffff);
+	mtk_connsys_spi_write(cs, CONNSYS_SPI_BT, 0x064, bt_rcal_w);
+	mtk_connsys_spi_write(cs, CONNSYS_SPI_TOP, ADIE6631_RG_BT_CLK_EN, 0x0);
+
+	dev_info(cs->dev, "MT6631 A-die initialized (id=0x%08x)\n", cs->adie_id);
+	return 0;
+}
+
 static int mtk_connsys_adie_cfg_locked(struct mtk_connsys *cs)
 {
+	if (cs->is_mt6631)
+		return mtk_connsys_adie6631_cfg_locked(cs);
+
 	static const struct mtk_connsys_adie_reg part1[] = {
 		{ ADIE_WRI_CTR2, 0x00007700 },
 		/* WiFi low power command: DBDC mode, legacy interface */
@@ -685,6 +799,28 @@ static int mtk_connsys_adie_cfg_locked(struct mtk_connsys *cs)
 
 static void mtk_connsys_adie_sleep_cfg(struct mtk_connsys *cs)
 {
+	if (cs->is_mt6631) {
+		static const u32 bg_addr6631[] = {
+			0xa0c0, 0xaa10, 0xaa04, 0xaa08, 0xa080, 0xa084, 0xaa10
+		};
+		static const u32 bg_on6631[] = {
+			0x38200001, 0xffffffff, 0, 0, 0, 0, 0xffffffff
+		};
+		static const u32 bg_off6631[] = {
+			0x20200001, 0, 0, 0, 0, 0, 0xffffffff
+		};
+		int i;
+
+		cs_rmw(cs, WB_SLP_CTL, 0x1f, 0x7);
+		for (i = 0; i < ARRAY_SIZE(bg_addr6631); i++)
+			cs_wr(cs, WB_BG_ADDR(i + 1), bg_addr6631[i]);
+		for (i = 0; i < ARRAY_SIZE(bg_on6631); i++)
+			cs_wr(cs, WB_BG_ON(i + 1), bg_on6631[i]);
+		for (i = 0; i < ARRAY_SIZE(bg_off6631); i++)
+			cs_wr(cs, WB_BG_OFF(i + 1), bg_off6631[i]);
+		return;
+	}
+
 	static const u32 bg_addr[] = { 0xa03c, 0xa03c, 0xab00, 0xab00, 0xab00, 0xa0c8 };
 	static const u32 bg_on[] = { 0, 0, 0xc0000000, 0xf8000000, 0xfc000000, 0 };
 	static const u32 bg_off[] = { 0x57400000, 0x57400000, 0, 0, 0xc4000000, 0x1 };
@@ -706,8 +842,8 @@ static int mtk_connsys_adie_cfg(struct mtk_connsys *cs)
 
 	cs_wr(cs, SYSRAM_CLOCK_TYPE, cs->xtal_52m ? 2 : 1);
 
-	/* CONN_WF_CTRL2 tells the A-die the clock frequency while it is reset */
-	if (cs->pins_adie_cfg) {
+	/* CONN_WF_CTRL2 tells the MT6637 A-die the clock frequency while it is reset */
+	if (!cs->is_mt6631 && cs->pins_adie_cfg) {
 		ret = pinctrl_select_state(cs->pinctrl, cs->pins_adie_cfg);
 		if (ret)
 			return ret;
@@ -726,7 +862,7 @@ static int mtk_connsys_adie_cfg(struct mtk_connsys *cs)
 	if (ret)
 		goto out_ck;
 
-	if (cs->pins_adie_cfg)
+	if (!cs->is_mt6631 && cs->pins_adie_cfg)
 		pinctrl_select_state(cs->pinctrl, cs->pins_default);
 
 	mtk_connsys_adie_sleep_cfg(cs);
@@ -742,9 +878,11 @@ static int mtk_connsys_afe_wbg_cal(struct mtk_connsys *cs)
 {
 	int ret;
 
-	ret = mtk_connsys_adie_write(cs, ADIE_ENCAL_WFBT_IF_SW_01, 0x80000000);
-	if (ret)
-		return ret;
+	if (!cs->is_mt6631) {
+		ret = mtk_connsys_adie_write(cs, ADIE_ENCAL_WFBT_IF_SW_01, 0x80000000);
+		if (ret)
+			return ret;
+	}
 
 	cs_set(cs, AFE_RG_DIG_EN_01, BIT(0));
 	udelay(60);
@@ -759,6 +897,9 @@ static int mtk_connsys_afe_wbg_cal(struct mtk_connsys *cs)
 	udelay(800);
 	cs_clr(cs, AFE_RG_DIG_EN_01, BIT(21) | BIT(20) | BIT(19));
 	cs_clr(cs, AFE_RG_DIG_EN_03, BIT(21) | BIT(20));
+
+	if (cs->is_mt6631)
+		return 0;
 
 	return mtk_connsys_adie_write(cs, ADIE_ENCAL_WFBT_IF_SW_01, 0x00000005);
 }
@@ -802,6 +943,9 @@ static int mtk_connsys_set_radio_status(struct mtk_connsys *cs, unsigned long ra
 
 static int mtk_connsys_adie_wf_xobuf(struct mtk_connsys *cs, bool on)
 {
+	if (cs->is_mt6631)
+		return 0;
+
 	const struct mtk_connsys_adie_reg regs[] = {
 		{ ADIE_TOP_XO_02, on ? 0xfe000000 : 0x88000000 },
 		{ ADIE_TOP_XO_03, on ? 0xe0000000 : 0x00000000 },
@@ -947,6 +1091,13 @@ static int mtk_connsys_hw_power_on(struct mtk_connsys *cs)
 	if (ret)
 		return ret;
 
+	/* MT6631 powers its digital/SPI core from VCN33_1/VCN33_2 as well */
+	if (cs->is_mt6631) {
+		ret = regulator_bulk_enable(ARRAY_SIZE(cs->rf_supplies), cs->rf_supplies);
+		if (ret)
+			goto err_common;
+	}
+
 	/* Host clock request must not keep the connsys clock always on */
 	regmap_clear_bits(cs->topckgen, TOPCKGEN_CONN_CK_CTRL, CONN_VON_HOST_CK_REQ_EN);
 
@@ -988,6 +1139,9 @@ err_pm:
 err_pins:
 	pinctrl_select_state(cs->pinctrl, cs->pins_sleep);
 err_regulators:
+	if (cs->is_mt6631)
+		regulator_bulk_disable(ARRAY_SIZE(cs->rf_supplies), cs->rf_supplies);
+err_common:
 	regulator_bulk_disable(ARRAY_SIZE(cs->common_supplies), cs->common_supplies);
 	return ret;
 }
@@ -1051,9 +1205,11 @@ int mtk_connsys_power_on(struct mtk_connsys *cs, enum mtk_connsys_radio radio)
 	if (first) {
 		mtk_connsys_low_power_cfg(cs);
 
-		ret = regulator_bulk_enable(ARRAY_SIZE(cs->rf_supplies), cs->rf_supplies);
-		if (ret)
-			goto err;
+		if (!cs->is_mt6631) {
+			ret = regulator_bulk_enable(ARRAY_SIZE(cs->rf_supplies), cs->rf_supplies);
+			if (ret)
+				goto err;
+		}
 	}
 
 	cs->radios |= BIT(radio);
@@ -1065,6 +1221,8 @@ err:
 	if (first) {
 		pm_runtime_put_sync(cs->dev);
 		pinctrl_select_state(cs->pinctrl, cs->pins_sleep);
+		if (cs->is_mt6631)
+			regulator_bulk_disable(ARRAY_SIZE(cs->rf_supplies), cs->rf_supplies);
 		regulator_bulk_disable(ARRAY_SIZE(cs->common_supplies), cs->common_supplies);
 	}
 out:
@@ -1219,6 +1377,7 @@ static int mtk_connsys_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	cs->dev = dev;
+	cs->is_mt6631 = of_device_is_compatible(dev->of_node, "mediatek,mt6878-6631-consys");
 	mutex_init(&cs->lock);
 	mutex_init(&cs->bringup_lock);
 	spin_lock_init(&cs->spi_lock);
@@ -1313,6 +1472,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(mtk_connsys_pm_ops, mtk_connsys_suspend, NULL);
 
 static const struct of_device_id mtk_connsys_of_match[] = {
 	{ .compatible = "mediatek,mt6878-connsys" },
+	{ .compatible = "mediatek,mt6878-6631-consys" },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mtk_connsys_of_match);

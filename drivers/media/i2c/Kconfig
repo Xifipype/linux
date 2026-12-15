@@ -100,6 +100,12 @@ config VIDEO_GC08A3
 	  To compile this driver as a module, choose M here: the
 	  module will be called gc08a3.
 
+config VIDEO_GC16B3
+	tristate "GalaxyCore gc16b3 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  Video4Linux2 sensor driver for the GalaxyCore gc16b3 camera.
+
 config VIDEO_GC2145
 	select V4L2_CCI_I2C
 	tristate "GalaxyCore GC2145 sensor support"
@@ -806,6 +812,12 @@ config VIDEO_S5K5BAF
 	help
 	  This is a V4L2 sensor driver for Samsung S5K5BAF 2M
 	  camera sensor with an embedded SoC image signal processor.
+
+config VIDEO_S5KGN9
+	tristate "Samsung S5KGN9SP sensor support"
+	select V4L2_CCI_I2C
+	help
+	  Video4Linux2 sensor driver for the Samsung S5KGN9SP camera.
 
 config VIDEO_S5K6A3
 	tristate "Samsung S5K6A3 sensor support"

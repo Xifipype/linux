@@ -6,11 +6,15 @@
 
 #include <linux/aperture.h>
 #include <linux/component.h>
+#include <linux/debugfs.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
 #include <linux/dma-mapping.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -240,6 +244,14 @@ static const unsigned int mt8195_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DP_INTF1,
 };
 
+static const unsigned int mt6878_mtk_ddp_vdo_main[] = {
+	DDP_COMPONENT_OVL_2L0,
+	DDP_COMPONENT_OVL_2L1,
+	DDP_COMPONENT_OVL_2L2,
+	DDP_COMPONENT_DSC0,
+	DDP_COMPONENT_DSI0,
+};
+
 static const unsigned int mt6878_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL_2L0,
 	DDP_COMPONENT_RSZ0,
@@ -338,6 +350,14 @@ static const struct mtk_mmsys_driver_data mt6878_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 	.shadow_register = true,
 	.cmd_mode = true,
+};
+
+static const struct mtk_mmsys_driver_data mt6878_mmsys_vdo_driver_data = {
+	.main_path = mt6878_mtk_ddp_vdo_main,
+	.main_len = ARRAY_SIZE(mt6878_mtk_ddp_vdo_main),
+	.mmsys_dev_num = 1,
+	.shadow_register = false,
+	.cmd_mode = false,
 };
 
 static const struct mtk_mmsys_driver_data mt8195_vdosys0_driver_data = {
@@ -1169,6 +1189,9 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	mtk_drm_data = (struct mtk_mmsys_driver_data *)of_id->data;
 	if (!mtk_drm_data)
 		return -EINVAL;
+	if (mtk_drm_data == &mt6878_mmsys_driver_data &&
+	    of_property_read_bool(phandle, "mediatek,video-mode"))
+		mtk_drm_data = (struct mtk_mmsys_driver_data *)&mt6878_mmsys_vdo_driver_data;
 
 	/* Try to build the display pipeline from devicetree graphs */
 	if (of_graph_is_present(phandle)) {
@@ -1373,8 +1396,111 @@ static struct platform_driver * const mtk_drm_drivers[] = {
 	&mtk_padding_driver,
 };
 
+static void galaga_dump_regs(struct seq_file *m, const char *name,
+			     phys_addr_t base, const u32 *offs, size_t n)
+{
+	void __iomem *va = ioremap(base, 0x1000);
+	size_t i;
+
+	if (!va) {
+		seq_printf(m, "=== %s (0x%llx) ioremap failed ===\n", name, (u64)base);
+		return;
+	}
+	seq_printf(m, "=== %s (0x%llx) ===\n", name, (u64)base);
+	for (i = 0; i < n; i++)
+		seq_printf(m, "  +0x%03x = 0x%08x\n", offs[i], readl(va + offs[i]));
+	iounmap(va);
+}
+
+static int galaga_disp_dump_show(struct seq_file *m, void *v)
+{
+	static const u32 mmsys_o[] = {
+		0x100, 0x110, 0x308, 0xc00, 0xc08, 0xc0c, 0xc10, 0xc14,
+		0xc34, 0xc3c, 0xd00, 0xd20, 0xd30, 0xd54, 0xd60, 0xd68,
+		0xd74, 0xd7c, 0xe00, 0xe0c, 0xe10, 0xe14, 0xe18, 0xe1c,
+		0xe20, 0xe24, 0xe28
+	};
+	static const u32 mutex_o[] = { 0x00, 0x04, 0x08, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34 };
+	static const u32 ovl_o[] = {
+		0x00, 0x04, 0x08, 0x0c, 0x20, 0x24, 0x28, 0x2c,
+		0x30, 0x38, 0x3c, 0x44, 0xc0, 0xc8, 0xd0, 0x1e0,
+		0x1f0, 0x1f4, 0x1f8, 0x1fc, 0x2d0, 0x2e0, 0xf40, 0xf60
+	};
+	static const u32 dsc_o[] = {
+		0x00, 0x04, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24,
+		0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x60, 0x70,
+		0x80, 0x84, 0x88, 0x8c, 0x90, 0x94, 0x98, 0x9c,
+		0x200, 0x228
+	};
+	static const u32 dsi_o[] = {
+		0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c,
+		0x20, 0x24, 0x28, 0x2c, 0x38, 0x50, 0x54, 0x58,
+		0x64, 0x110, 0x114, 0x118, 0x11c, 0x170, 0x400, 0x404,
+		0x410, 0xc00
+	};
+	static const u32 mipi_o[] = {
+		0x04, 0x08, 0x0c, 0x28, 0x2c, 0x30, 0x3c, 0x50,
+		0x15c, 0x25c, 0x320, 0x35c, 0x45c, 0x55c
+	};
+	static const u32 larb_o[] = {
+		0x00, 0x04, 0x10, 0x20, 0x78, 0x380, 0x384, 0x388, 0x38c, 0x390
+	};
+
+	galaga_dump_regs(m, "MMSYS", 0x14000000, mmsys_o, ARRAY_SIZE(mmsys_o));
+	galaga_dump_regs(m, "MUTEX0", 0x14001000, mutex_o, ARRAY_SIZE(mutex_o));
+	galaga_dump_regs(m, "OVL0_2L", 0x14002000, ovl_o, ARRAY_SIZE(ovl_o));
+	galaga_dump_regs(m, "OVL1_2L", 0x14003000, ovl_o, ARRAY_SIZE(ovl_o));
+	galaga_dump_regs(m, "OVL2_2L", 0x14004000, ovl_o, ARRAY_SIZE(ovl_o));
+	galaga_dump_regs(m, "DSC0", 0x14019000, dsc_o, ARRAY_SIZE(dsc_o));
+	galaga_dump_regs(m, "DSI0", 0x1401a000, dsi_o, ARRAY_SIZE(dsi_o));
+	galaga_dump_regs(m, "MIPI_TX0", 0x11e50000, mipi_o, ARRAY_SIZE(mipi_o));
+	galaga_dump_regs(m, "SMI_LARB0", 0x1401e000, larb_o, ARRAY_SIZE(larb_o));
+	return 0;
+}
+
+DEFINE_SHOW_ATTRIBUTE(galaga_disp_dump);
+
+static ssize_t galaga_disp_poke_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	char buf[64];
+	u32 addr, val;
+	void __iomem *va;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	if (sscanf(buf, "%x %x", &addr, &val) != 2)
+		return -EINVAL;
+	if ((addr & 3) ||
+	    !((addr >= 0x14000000 && addr < 0x14020000) ||
+	      (addr >= 0x11e50000 && addr < 0x11e51000)))
+		return -EACCES;
+
+	va = ioremap(addr & ~0xfffU, 0x1000);
+	if (!va)
+		return -ENOMEM;
+	writel(val, va + (addr & 0xfffU));
+	pr_info("galaga_poke: 0x%08x <= 0x%08x (readback=0x%08x)\n",
+		addr, val, readl(va + (addr & 0xfffU)));
+	iounmap(va);
+	return count;
+}
+
+static const struct file_operations galaga_disp_poke_fops = {
+	.owner = THIS_MODULE,
+	.write = galaga_disp_poke_write,
+	.llseek = noop_llseek,
+};
+
 static int __init mtk_drm_init(void)
 {
+	debugfs_create_file("galaga_disp_dump", 0444, NULL, NULL,
+			    &galaga_disp_dump_fops);
+	debugfs_create_file("galaga_disp_poke", 0200, NULL, NULL,
+			    &galaga_disp_poke_fops);
 	return platform_register_drivers(mtk_drm_drivers,
 					 ARRAY_SIZE(mtk_drm_drivers));
 }

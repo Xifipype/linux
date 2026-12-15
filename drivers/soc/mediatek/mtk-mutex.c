@@ -853,6 +853,15 @@ static const struct mtk_mutex_data mt6878_mutex_driver_data = {
 	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
 };
 
+static const struct mtk_mutex_data mt6878_mutex_vdo_driver_data = {
+	.mutex_mod = mt6878_mutex_mod,
+	.dsi0_cmd_mode = false,
+	.mutex_sof = mt8183_mutex_sof,
+	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
+	.mutex_mod1_reg = MT8183_MUTEX0_MOD1,
+	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
+};
+
 static const struct mtk_mutex_data mt8195_mutex_driver_data = {
 	.mutex_mod = mt8195_mutex_mod,
 	.mutex_sof = mt8195_mutex_sof,
@@ -968,6 +977,11 @@ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 			mtk_mutex_update_mod(mtx, mutex, mtx->data->mutex_mod[id], true);
 		} else {
 			sof_id = MUTEX_SOF_DSI0;
+			if (mtx->data == &mt6878_mutex_vdo_driver_data) {
+				offset = DISP_REG_MUTEX_MOD(mtx, 0, mutex->id);
+				reg = readl_relaxed(mtx->regs + offset);
+				writel_relaxed(reg | 0x1280ffc7, mtx->regs + offset);
+			}
 		}
 		break;
 	case DDP_COMPONENT_DSI1:
@@ -1184,6 +1198,9 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 		mtx->mutex[i].id = i;
 
 	mtx->data = of_device_get_match_data(dev);
+	if (mtx->data == &mt6878_mutex_driver_data &&
+	    of_property_read_bool(dev->of_node, "mediatek,video-mode"))
+		mtx->data = &mt6878_mutex_vdo_driver_data;
 
 	if (!mtx->data->no_clk) {
 		mtx->clk = devm_clk_get(dev, NULL);

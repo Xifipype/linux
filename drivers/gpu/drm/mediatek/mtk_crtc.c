@@ -435,7 +435,7 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
 
-		if (i == 1)
+		if (i > 0)
 			mtk_ddp_comp_bgclr_in_on(comp);
 
 		mtk_ddp_comp_set_dsc(comp, dsc);
@@ -480,7 +480,7 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
-		if (i == 1)
+		if (i > 0)
 			mtk_ddp_comp_bgclr_in_off(mtk_crtc->ddp_comp[i]);
 	}
 
@@ -1244,17 +1244,21 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	spin_lock_init(&mtk_crtc->config_lock);
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
-	i = priv->mbox_index++;
-	mtk_crtc->cmdq_client.client.dev = mtk_crtc->mmsys_dev;
-	mtk_crtc->cmdq_client.client.tx_block = false;
-	mtk_crtc->cmdq_client.client.knows_txdone = true;
-	mtk_crtc->cmdq_client.client.rx_callback = ddp_cmdq_cb;
-	mtk_crtc->cmdq_client.chan =
-			mbox_request_channel(&mtk_crtc->cmdq_client.client, i);
-	if (IS_ERR(mtk_crtc->cmdq_client.chan)) {
-		dev_dbg(dev, "mtk_crtc %d failed to create mailbox client, writing register by CPU now\n",
-			drm_crtc_index(&mtk_crtc->base));
+	if (of_property_read_bool(mtk_crtc->mmsys_dev->of_node, "mediatek,video-mode")) {
 		mtk_crtc->cmdq_client.chan = NULL;
+	} else {
+		i = priv->mbox_index++;
+		mtk_crtc->cmdq_client.client.dev = mtk_crtc->mmsys_dev;
+		mtk_crtc->cmdq_client.client.tx_block = false;
+		mtk_crtc->cmdq_client.client.knows_txdone = true;
+		mtk_crtc->cmdq_client.client.rx_callback = ddp_cmdq_cb;
+		mtk_crtc->cmdq_client.chan =
+				mbox_request_channel(&mtk_crtc->cmdq_client.client, i);
+		if (IS_ERR(mtk_crtc->cmdq_client.chan)) {
+			dev_dbg(dev, "mtk_crtc %d failed to create mailbox client, writing register by CPU now\n",
+				drm_crtc_index(&mtk_crtc->base));
+			mtk_crtc->cmdq_client.chan = NULL;
+		}
 	}
 
 	if (mtk_crtc->cmdq_client.chan) {

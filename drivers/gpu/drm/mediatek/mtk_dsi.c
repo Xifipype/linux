@@ -73,6 +73,10 @@
 #define DSI_DEBUG_SEL		0x170
 #define MM_RST_SEL			BIT(10)
 #define DSI_BUF_CON0		0x400
+#define BUF_BUF_EN			BIT(0)
+#define BUF_VDE_BLOCK_URGENT		BIT(3)
+#define BUF_PREURGENT_EN		BIT(20)
+#define BUF_PREURGENT_MODE		BIT(21)
 #define DSI_BUF_CON1		0x404
 #define DSI_TX_BUF_RW_TIMES	0x410
 #define DSI_BUF_SODI_HIGH	0x414
@@ -92,6 +96,7 @@
 #define EXT_TE_EDGE			BIT(10)
 #define MAX_RTN_SIZE			GENMASK(15, 12)
 #define HSTX_CKLP_EN			BIT(16)
+#define EXT_TE_TIME_VM			GENMASK(23, 20)
 
 #define DSI_PSCTRL		0x1c
 #define DSI_PS_WC			GENMASK(14, 0)
@@ -277,8 +282,18 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
 static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 {
 	u32 timcon0, timcon1, timcon2, timcon3;
+	u32 dt_timcon[4];
 	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, HZ_PER_MHZ);
 	struct mtk_phy_timing *timing = &dsi->phy_timing;
+
+	if (!of_property_read_u32_array(dsi->host.dev->of_node,
+					"mediatek,phy-timcon", dt_timcon, 4)) {
+		writel(dt_timcon[0], dsi->regs + DSI_PHY_TIMECON0);
+		writel(dt_timcon[1], dsi->regs + DSI_PHY_TIMECON1);
+		writel(dt_timcon[2], dsi->regs + DSI_PHY_TIMECON2);
+		writel(dt_timcon[3], dsi->regs + DSI_PHY_TIMECON3);
+		return;
+	}
 
 	timing->lpx = (60 * data_rate_mhz / (8 * 1000)) + 1;
 	timing->da_hs_prepare = (80 * data_rate_mhz + 4 * 1000) / 8000;
@@ -481,10 +496,35 @@ static void mtk_dsi_cmdmode_buf_config(struct mtk_dsi *dsi)
 	mtk_dsi_mask(dsi, DSI_BUF_CON0, 0xf, 0xf);
 }
 
+static void mtk_dsi_vdomode_buf_config(struct mtk_dsi *dsi)
+{
+	/*
+	 * MT6878 N4 video-mode FIFO thresholds. Preserve the SRAM capacity
+	 * field and buffer ownership bits programmed by hardware.
+	 */
+	mtk_dsi_mask(dsi, DSI_BUF_CON1, GENMASK(14, 0), 0);
+	mtk_dsi_mask(dsi, DSI_DEBUG_SEL, MM_RST_SEL, MM_RST_SEL);
+	writel(0x0000060b, dsi->regs + DSI_BUF_SODI_HIGH);
+	writel(0x00000183, dsi->regs + DSI_BUF_SODI_LOW);
+	writel(0x00000167, dsi->regs + DSI_BUF_PREULTRA_HIGH);
+	writel(0x00000159, dsi->regs + DSI_BUF_PREULTRA_LOW);
+	writel(0x00000159, dsi->regs + DSI_BUF_ULTRA_HIGH);
+	writel(0x0000013e, dsi->regs + DSI_BUF_ULTRA_LOW);
+	writel(0x000000cf, dsi->regs + DSI_BUF_URGENT_HIGH);
+	writel(0x000000c1, dsi->regs + DSI_BUF_URGENT_LOW);
+	writel(0x000276b4, dsi->regs + DSI_TX_BUF_RW_TIMES);
+	mtk_dsi_mask(dsi, DSI_BUF_CON0,
+		     BUF_BUF_EN | BUF_VDE_BLOCK_URGENT |
+		     BUF_PREURGENT_EN | BUF_PREURGENT_MODE,
+		     BUF_BUF_EN | BUF_PREURGENT_EN);
+}
+
 static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
 {
 	u32 regval, tmp_reg = 0;
 	u8 i;
+	bool has_vdo_wc = of_property_present(dsi->host.dev->of_node,
+					      "mediatek,video-timing-wc");
 
 	/* Number of DSI lanes (max 4 lanes), each bit enables one DSI lane. */
 	for (i = 0; i < dsi->lanes; i++)
@@ -492,10 +532,10 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
 
 	regval = FIELD_PREP(LANE_NUM, tmp_reg);
 
-	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+	if ((dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) || has_vdo_wc)
 		regval |= HSTX_CKLP_EN;
 
-	if (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)
+	if ((dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET) && !has_vdo_wc)
 		regval |= DIS_EOT;
 
 	/* Command mode: enable the hardware external-TE input so the DSI
@@ -513,6 +553,8 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
 	if (!(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
 		writel(DSI_WMEM_CONTI, dsi->regs + DSI_MEM_CONTI);
 		mtk_dsi_cmdmode_buf_config(dsi);
+	} else if (has_vdo_wc) {
+		mtk_dsi_vdomode_buf_config(dsi);
 	}
 }
 
@@ -563,13 +605,22 @@ static void mtk_dsi_ps_control(struct mtk_dsi *dsi, bool config_vact)
 	}
 
 out:
+	{
+		bool has_vdo_wc = of_property_present(dsi->host.dev->of_node,
+						      "mediatek,video-timing-wc");
 
-	if (config_vact) {
-		vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
-		writel(vact_nl, dsi->regs + DSI_VACT_NL);
-		writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
+		if (config_vact) {
+			vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
+			writel(vact_nl, dsi->regs + DSI_VACT_NL);
+			if (!has_vdo_wc)
+				writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
+		}
+		if (has_vdo_wc)
+			mtk_dsi_mask(dsi, DSI_PSCTRL, DSI_PS_WC | DSI_PS_SEL,
+				     ps_val);
+		else
+			writel(ps_val, dsi->regs + DSI_PSCTRL);
 	}
-	writel(ps_val, dsi->regs + DSI_PSCTRL);
 }
 
 static void mtk_dsi_config_vdo_timing_per_frame_lp(struct mtk_dsi *dsi)
@@ -708,6 +759,7 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
 {
 	struct videomode *vm = &dsi->vm;
+	u32 dt_wc[3];
 
 	writel(vm->vsync_len, dsi->regs + DSI_VSA_NL);
 	writel(vm->vback_porch, dsi->regs + DSI_VBP_NL);
@@ -726,6 +778,15 @@ static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
 		writel(FIELD_PREP(DSI_HEIGHT, vm->vactive) |
 		       FIELD_PREP(DSI_WIDTH, width),
 		       dsi->regs + DSI_SIZE_CON);
+	}
+
+	if (!of_property_read_u32_array(dsi->host.dev->of_node,
+					"mediatek,video-timing-wc", dt_wc, 3)) {
+		writel(dt_wc[0], dsi->regs + DSI_HSA_WC);
+		writel(dt_wc[1], dsi->regs + DSI_HBP_WC);
+		writel(dt_wc[2], dsi->regs + DSI_HFP_WC);
+		mtk_dsi_ps_control(dsi, false);
+		return;
 	}
 
 	if (dsi->driver_data->support_per_frame_lp)
@@ -821,10 +882,12 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 	status = readl(dsi->regs + DSI_INTSTA) & flag;
 
 	if (status) {
+		int loops = 10000;
+
 		do {
 			mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
 			tmp = readl(dsi->regs + DSI_INTSTA);
-		} while (tmp & DSI_BUSY);
+		} while ((tmp & DSI_BUSY) && --loops);
 
 		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
 		mtk_dsi_irq_data_set(dsi, status);
@@ -885,8 +948,16 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	if (dsi->dsc)
 		bit_per_pixel = dsi->dsc->bits_per_pixel >> 4;
 
-	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
-					  dsi->lanes);
+	{
+		u32 dt_data_rate = 0;
+
+		if (!of_property_read_u32(dev->of_node, "mediatek,data-rate", &dt_data_rate) &&
+		    dt_data_rate)
+			dsi->data_rate = dt_data_rate;
+		else
+			dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
+							  dsi->lanes);
+	}
 
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
@@ -908,18 +979,20 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		goto err_disable_engine_clk;
 	}
 
-	/*
-	 * Bypass the DSI shadow register before enabling the engine. The vendor
-	 * mt6878_dsi_driver_data has need_bypass_shadow=TRUE, so DSI config
-	 * writes go live immediately rather than waiting for a frame SOF commit.
-	 */
-	if (dsi->driver_data->has_shadow_ctl)
-		writel(FORCE_COMMIT | BYPASS_SHADOW,
-		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
-
 	mtk_dsi_enable(dsi);
 
+	/*
+	 * Bypass the DSI shadow register after enabling the engine (matching
+	 * MT6878 video-mode bringup) so DSI config writes take effect immediately.
+	 */
+	if (dsi->driver_data->has_shadow_ctl)
+		writel(FORCE_COMMIT | BYPASS_SHADOW |
+		       ((dsi->mode_flags & MIPI_DSI_MODE_VIDEO) ? BIT(2) : 0),
+		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
+
 	mtk_dsi_reset_engine(dsi);
+	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO)
+		mtk_dsi_set_cmd_mode(dsi);
 	mtk_dsi_phy_timconfig(dsi);
 
 	mtk_dsi_ps_control(dsi, true);
@@ -978,8 +1051,31 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 	if (dsi->enabled)
 		return;
 
-	mtk_dsi_set_mode(dsi);
+	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO) {
+		mtk_dsi_lane_ready(dsi);
+		if (of_property_present(dsi->host.dev->of_node,
+					"mediatek,video-timing-wc"))
+			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_TIME_VM,
+				     FIELD_PREP(EXT_TE_TIME_VM, 1));
+		mtk_dsi_set_mode(dsi);
+		mtk_dsi_clk_hs_mode(dsi, 1);
+	} else {
+		mtk_dsi_set_mode(dsi);
+	}
 	mtk_dsi_start(dsi);
+
+	dev_info(dsi->host.dev,
+		 "dsi_en: rate=%u mode=0x%x txrx=0x%x ps=0x%x size=0x%x vact=0x%x hwc=%x/%x/%x buf0=0x%x\n",
+		 dsi->data_rate,
+		 readl(dsi->regs + DSI_MODE_CTRL),
+		 readl(dsi->regs + DSI_TXRX_CTRL),
+		 readl(dsi->regs + DSI_PSCTRL),
+		 readl(dsi->regs + DSI_SIZE_CON),
+		 readl(dsi->regs + DSI_VACT_NL),
+		 readl(dsi->regs + DSI_HSA_WC),
+		 readl(dsi->regs + DSI_HBP_WC),
+		 readl(dsi->regs + DSI_HFP_WC),
+		 readl(dsi->regs + DSI_BUF_CON0));
 
 	dsi->enabled = true;
 }
@@ -1042,8 +1138,10 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 	if (ret < 0)
 		drm_err(drm, "failed to power on dsi\n");
 
-	mtk_dsi_lane_ready(dsi);
-	mtk_dsi_clk_hs_mode(dsi, 1);
+	if (!(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		mtk_dsi_lane_ready(dsi);
+		mtk_dsi_clk_hs_mode(dsi, 1);
+	}
 }
 
 static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
@@ -1593,6 +1691,14 @@ static const struct mtk_dsi_driver_data mt8186_dsi_driver_data = {
 	.has_size_ctl = true,
 };
 
+static const struct mtk_dsi_driver_data mt6878_dsi_driver_data = {
+	.reg_cmdq_off = 0xd00,
+	.reg_vm_cmd_off = 0x200,
+	.reg_shadow_dbg_off = 0xc00,
+	.has_shadow_ctl = true,
+	.has_size_ctl = true,
+};
+
 static const struct mtk_dsi_driver_data mt8188_dsi_driver_data = {
 	.reg_cmdq_off = 0xd00,
 	.reg_vm_cmd_off = 0x200,
@@ -1610,7 +1716,7 @@ static const struct of_device_id mtk_dsi_of_match[] = {
 	{ .compatible = "mediatek,mt8183-dsi", .data = &mt8183_dsi_driver_data },
 	{ .compatible = "mediatek,mt8186-dsi", .data = &mt8186_dsi_driver_data },
 	{ .compatible = "mediatek,mt8188-dsi", .data = &mt8188_dsi_driver_data },
-	{ .compatible = "mediatek,mt6878-dsi", .data = &mt8188_dsi_driver_data },
+	{ .compatible = "mediatek,mt6878-dsi", .data = &mt6878_dsi_driver_data },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mtk_dsi_of_match);

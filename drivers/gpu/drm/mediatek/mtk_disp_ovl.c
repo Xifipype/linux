@@ -23,11 +23,13 @@
 
 #define DISP_REG_OVL_INTEN			0x0004
 #define OVL_FME_CPL_INT					BIT(1)
+#define OVL_FME_START_INT				BIT(14)
 #define DISP_REG_OVL_INTSTA			0x0008
 #define DISP_REG_OVL_EN				0x000c
 #define DISP_REG_OVL_RST			0x0014
 #define DISP_REG_OVL_ROI_SIZE			0x0020
 #define DISP_REG_OVL_DATAPATH_CON		0x0024
+#define DISP_REG_OVL_PQ_LOOP_CON		0x02e0
 #define OVL_LAYER_SMI_ID_EN				BIT(0)
 #define OVL_BGCLR_SEL_IN				BIT(2)
 #define OVL_LAYER_AFBC_EN(n)				BIT(4+n)
@@ -188,6 +190,7 @@ struct mtk_disp_ovl {
 	void __iomem			*regs;
 	struct cmdq_client_reg		cmdq_reg;
 	const struct mtk_disp_ovl_data	*data;
+	bool				video_mode;
 	void				(*vblank_cb)(void *data);
 	void				*vblank_cb_data;
 };
@@ -195,9 +198,27 @@ struct mtk_disp_ovl {
 static irqreturn_t mtk_disp_ovl_irq_handler(int irq, void *dev_id)
 {
 	struct mtk_disp_ovl *priv = dev_id;
+	static int dump_cnt;
 
 	/* Clear frame completion interrupt */
 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+
+	if (priv->video_mode && dump_cnt < 2) {
+		dump_cnt++;
+		if (dump_cnt == 2)
+			pr_info("ovl0_live: en=0x%x src=0x%x roi=0x%x dp=0x%x l0_con=0x%x l0_sz=0x%x l0_pitch=0x%x l0_addr=0x%x rdma0=0x%x gmc0=0x%x pq=0x%x\n",
+				readl(priv->regs + DISP_REG_OVL_EN),
+				readl(priv->regs + DISP_REG_OVL_SRC_CON),
+				readl(priv->regs + DISP_REG_OVL_ROI_SIZE),
+				readl(priv->regs + DISP_REG_OVL_DATAPATH_CON),
+				readl(priv->regs + DISP_REG_OVL_CON(0)),
+				readl(priv->regs + DISP_REG_OVL_SRC_SIZE(0)),
+				readl(priv->regs + DISP_REG_OVL_PITCH(0)),
+				readl(priv->regs + DISP_REG_OVL_ADDR_MT8173),
+				readl(priv->regs + DISP_REG_OVL_RDMA_CTRL(0)),
+				readl(priv->regs + DISP_REG_OVL_RDMA_GMC(0)),
+				readl(priv->regs + DISP_REG_OVL_PQ_LOOP_CON));
+	}
 
 	if (!priv->vblank_cb)
 		return IRQ_NONE;
@@ -230,7 +251,8 @@ void mtk_ovl_enable_vblank(struct device *dev)
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
 	writel(0x0, ovl->regs + DISP_REG_OVL_INTSTA);
-	writel_relaxed(OVL_FME_CPL_INT, ovl->regs + DISP_REG_OVL_INTEN);
+	writel_relaxed(ovl->video_mode ? OVL_FME_START_INT : OVL_FME_CPL_INT,
+		       ovl->regs + DISP_REG_OVL_INTEN);
 }
 
 void mtk_ovl_disable_vblank(struct device *dev)
@@ -293,6 +315,22 @@ void mtk_ovl_start(struct device *dev)
 		reg = reg | OVL_LAYER_SMI_ID_EN;
 		writel_relaxed(reg, ovl->regs + DISP_REG_OVL_DATAPATH_CON);
 	}
+	if (ovl->video_mode) {
+		unsigned int reg;
+
+		writel(BIT(0), ovl->regs + DISP_REG_OVL_RST);
+		writel(0, ovl->regs + DISP_REG_OVL_RST);
+		writel(0, ovl->regs + DISP_REG_OVL_INTSTA);
+		reg = readl(ovl->regs + DISP_REG_OVL_DATAPATH_CON);
+		writel_relaxed(reg | BIT(24) | BIT(25) | BIT(26),
+			       ovl->regs + DISP_REG_OVL_DATAPATH_CON);
+		reg = readl(ovl->regs + DISP_REG_OVL_PQ_LOOP_CON);
+		writel_relaxed(reg & ~BIT(0), ovl->regs + DISP_REG_OVL_PQ_LOOP_CON);
+		writel_relaxed(0x00e00001, ovl->regs + DISP_REG_OVL_EN);
+		reg = readl(ovl->regs + DISP_REG_OVL_SRC_CON);
+		writel_relaxed(reg & ~BIT(8), ovl->regs + DISP_REG_OVL_SRC_CON);
+		return;
+	}
 	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
 }
 
@@ -352,8 +390,10 @@ void mtk_ovl_config(struct device *dev, unsigned int w,
 	mtk_ddp_write_relaxed(cmdq_pkt, OVL_COLOR_ALPHA, &ovl->cmdq_reg,
 			      ovl->regs, DISP_REG_OVL_ROI_BGCLR);
 
-	mtk_ddp_write(cmdq_pkt, 0x1, &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RST);
-	mtk_ddp_write(cmdq_pkt, 0x0, &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RST);
+	if (!ovl->video_mode) {
+		mtk_ddp_write(cmdq_pkt, 0x1, &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RST);
+		mtk_ddp_write(cmdq_pkt, 0x0, &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RST);
+	}
 }
 
 unsigned int mtk_ovl_layer_nr(struct device *dev)
@@ -439,7 +479,7 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 			      &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RDMA_GMC(idx));
 	}
 	mtk_ddp_write_mask(cmdq_pkt, BIT(idx), &ovl->cmdq_reg, ovl->regs,
-			   DISP_REG_OVL_SRC_CON, BIT(idx));
+			   DISP_REG_OVL_SRC_CON, BIT(idx) | BIT(8));
 }
 
 void mtk_ovl_layer_off(struct device *dev, unsigned int idx,
@@ -691,6 +731,7 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 #endif
 
 	priv->data = of_device_get_match_data(dev);
+	priv->video_mode = of_property_read_bool(dev->of_node, "mediatek,video-mode");
 	platform_set_drvdata(pdev, priv);
 
 	/*

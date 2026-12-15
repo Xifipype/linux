@@ -14,6 +14,7 @@
 #define MIPITX_LANE_CON			0x0004
 #define MIPITX_VOLTAGE_SEL		0x0008
 #define RG_DSI_PRD_REF_SEL			GENMASK(5, 0)
+#define RG_DSI_HSTX_LDO_REF_SEL			GENMASK(9, 6)
 #define MIPITX_PRESERVED		0x000c
 
 #define MIPITX_PLL_PWR			0x0028
@@ -31,7 +32,13 @@
 #define MIPITX_SW_CTRL_CON4		0x0050
 #define SW_ANA_CK_EN				BIT(0)
 
+#define MIPITX_D2_SW_CTL_EN		0x015c
+#define MIPITX_D0_SW_CTL_EN		0x025c
 #define MIPITX_CK_CKMODE_EN		0x0320
+#define MIPITX_CK_SW_CTL_EN		0x035c
+#define MIPITX_D1_SW_CTL_EN		0x045c
+#define MIPITX_D3_SW_CTL_EN		0x055c
+#define DSI_SW_CTL_EN				BIT(0)
 #define DSI_CK_CKMODE_EN			BIT(0)
 
 /*
@@ -91,6 +98,8 @@ static int mtk_mipi_tx_pll_prepare(struct clk_hw *hw)
 
 	mtk_phy_update_field(base + MIPITX_VOLTAGE_SEL, RG_DSI_PRD_REF_SEL,
 			     rate < 2500 ? 0x0 : 0x4);
+	mtk_phy_update_field(base + MIPITX_VOLTAGE_SEL, RG_DSI_HSTX_LDO_REF_SEL,
+			     (mipi_tx->mipitx_drive - 3000) / 200);
 
 	writel(rate < 2500 ? 0xffff00f0 : 0xffff0030, base + MIPITX_PRESERVED);
 	writel(0x00ff12e0, base + MIPITX_PLL_CON4);
@@ -113,6 +122,7 @@ static int mtk_mipi_tx_pll_prepare(struct clk_hw *hw)
 
 	mtk_phy_update_field(base + MIPITX_PLL_CON1, RG_DSI_PLL_POSDIV, txdiv0);
 	mtk_phy_clear_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_DIV3_EN);
+	mtk_phy_set_bits(base + MIPITX_SW_CTRL_CON4, SW_ANA_CK_EN);
 	mtk_phy_set_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
 
 	usleep_range(50, 100);
@@ -155,11 +165,14 @@ static const struct clk_ops mtk_mipi_tx_pll_ops = {
 static void mtk_mipi_tx_power_on_signal(struct phy *phy)
 {
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+	void __iomem *base = mipi_tx->regs;
 
-	/* Put the clock lane into clock mode; lane mapping is left at the
-	 * default (0..3, CK) programmed by the bootloader.
-	 */
-	mtk_phy_set_bits(mipi_tx->regs + MIPITX_CK_CKMODE_EN, DSI_CK_CKMODE_EN);
+	mtk_phy_clear_bits(base + MIPITX_D0_SW_CTL_EN, DSI_SW_CTL_EN);
+	mtk_phy_clear_bits(base + MIPITX_D1_SW_CTL_EN, DSI_SW_CTL_EN);
+	mtk_phy_clear_bits(base + MIPITX_D2_SW_CTL_EN, DSI_SW_CTL_EN);
+	mtk_phy_clear_bits(base + MIPITX_D3_SW_CTL_EN, DSI_SW_CTL_EN);
+	mtk_phy_clear_bits(base + MIPITX_CK_SW_CTL_EN, DSI_SW_CTL_EN);
+	mtk_phy_set_bits(base + MIPITX_CK_CKMODE_EN, DSI_CK_CKMODE_EN);
 }
 
 static void mtk_mipi_tx_power_off_signal(struct phy *phy)
