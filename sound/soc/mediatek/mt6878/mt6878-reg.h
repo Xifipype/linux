@@ -38,6 +38,10 @@
 #define AUDIO_TOP_CON4			0x0010
 #define AUDIO_ENGEN_CON0		0x0014
 #define AUDIO_ENGEN_CON0_ENGEN_ON	(BIT(0) | BIT(1))
+#define AUDIO_ENGEN_CON0_APLL1_EN_ON	BIT(2)
+#define AUDIO_ENGEN_CON0_APLL2_EN_ON	BIT(3)
+#define AFE_APLL1_TUNER_CFG		0x0034
+#define AFE_APLL2_TUNER_CFG		0x0038
 
 /* ---- Top level / interrupt controller (AFE_IRQ_MCU) ---- */
 #define AFE_IRQ_MCU_EN			0x0100

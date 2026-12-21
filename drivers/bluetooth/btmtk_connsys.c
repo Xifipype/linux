@@ -169,6 +169,7 @@
 #define WMT_EVENT_CODE			0xe4
 #define WMT_DIR_CMD			0x01
 #define WMT_DIR_EVT			0x02
+#define WMT_OP_TSSI_CFG			0x02
 #define WMT_OP_FUNC_CTRL		0x06
 
 /* H4 packet types */
@@ -1026,8 +1027,18 @@ static int btmtk_hci_flush(struct hci_dev *hdev)
 static int btmtk_hci_setup(struct hci_dev *hdev)
 {
 	struct btmtk_connsys *bt = hci_get_drvdata(hdev);
+	/*
+	 * On MT6631 A-die, disable bt_tssi_from_wifi before enabling BT so the
+	 * BGF firmware does not assert in hw_radio_a6631.c #458 on Classic TX
+	 * when Wi-Fi TSSI calibration data is not present in conn_infra SYSRAM.
+	 */
+	static const u8 tssi_cfg[] = { 0x10, 0x00, 0x00, 0x00 };
 	static const u8 func_on[] = { 0x00, 0x01 };	/* subsys 0 (BT), on */
 	int ret;
+
+	ret = btmtk_wmt_cmd(bt, WMT_OP_TSSI_CFG, tssi_cfg, sizeof(tssi_cfg));
+	if (ret)
+		dev_dbg(bt->dev, "WMT TSSI_CFG skipped/failed (%d)\n", ret);
 
 	/* Enable the Bluetooth function in the firmware before normal traffic */
 	ret = btmtk_wmt_cmd(bt, WMT_OP_FUNC_CTRL, func_on, sizeof(func_on));

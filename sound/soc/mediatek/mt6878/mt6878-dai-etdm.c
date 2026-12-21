@@ -34,14 +34,35 @@ enum {
 };
 
 /*
- * Enable the ETDM_OUT4 master clock: park the i2sin1 master-clock mux on the
- * APLL2 path (48 kHz family) and run the i2sin1 divider at the target MCLK.
- * The ETDM block divides this down to BCLK internally from its CON registers.
+ * Enable the APLL2 audio clock engine (48 kHz family, 196.608 MHz -> 49.152 MHz
+ * engine clock) and the ETDM_OUT4 master-clock divider, matching the downstream
+ * mt6878_apll2_enable() sequence. Without TOP_MUX_AUD_ENG2, AFE_APLL2_TUNER_CFG,
+ * and AUDIO_ENGEN_CON0.APLL2_EN_ON, the AFE internal APLL2 clock engine stays
+ * idle and ETDM_OUT4/IN4 never drive BCLK/LRCK.
  */
 static int mt6878_i2sout4_clk_enable(struct mtk_base_afe *afe)
 {
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
 	int ret;
+
+	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2]);
+	if (ret)
+		goto err_aud2;
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2],
+		       afe_priv->clk[MT6878_CLK_TOP_APLL2_CK]);
+
+	/* 196.608 MHz / 4 = 49.152 MHz AFE APLL2 engine clock */
+	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2]);
+	if (ret)
+		goto err_eng2;
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2],
+		       afe_priv->clk[MT6878_CLK_TOP_APLL2_D4]);
+
+	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H]);
+	if (ret)
+		goto err_aud_h;
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H],
+		       afe_priv->clk[MT6878_CLK_TOP_APLL2_CK]);
 
 	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_AUD_APLL2]);
 	if (ret)
@@ -50,11 +71,13 @@ static int mt6878_i2sout4_clk_enable(struct mtk_base_afe *afe)
 	if (ret)
 		goto err_tuner2;
 
-	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2]);
-	if (ret)
-		goto err_aud2;
-	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2],
-		       afe_priv->clk[MT6878_CLK_TOP_APLL2_CK]);
+	/* Enable APLL2 tuner and AFE APLL2 clock engine (AUDIO_ENGEN_CON0 bit 3) */
+	regmap_update_bits(afe->regmap, AFE_APLL2_TUNER_CFG,
+			   0x0000fff7, 0x00000374);
+	regmap_update_bits(afe->regmap, AFE_APLL2_TUNER_CFG, 0x1, 0x1);
+	regmap_update_bits(afe->regmap, AUDIO_ENGEN_CON0,
+			   AUDIO_ENGEN_CON0_APLL2_EN_ON,
+			   AUDIO_ENGEN_CON0_APLL2_EN_ON);
 
 	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_TOP_I2SIN1_M_SEL]);
 	if (ret)
@@ -73,12 +96,25 @@ static int mt6878_i2sout4_clk_enable(struct mtk_base_afe *afe)
 err_div:
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_I2SIN1_M_SEL]);
 err_i2sin1_sel:
-	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2]);
-err_aud2:
+	regmap_update_bits(afe->regmap, AUDIO_ENGEN_CON0,
+			   AUDIO_ENGEN_CON0_APLL2_EN_ON, 0);
+	regmap_update_bits(afe->regmap, AFE_APLL2_TUNER_CFG, 0x1, 0);
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL_TUNER2]);
 err_tuner2:
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL2]);
 err_apll2:
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H],
+		       afe_priv->clk[MT6878_CLK_TOP_CLK26M]);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H]);
+err_aud_h:
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2],
+		       afe_priv->clk[MT6878_CLK_TOP_CLK26M]);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2]);
+err_eng2:
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2],
+		       afe_priv->clk[MT6878_CLK_TOP_CLK26M]);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2]);
+err_aud2:
 	dev_info(afe->dev, "%s() failed %d\n", __func__, ret);
 	return ret;
 }
@@ -89,9 +125,25 @@ static void mt6878_i2sout4_clk_disable(struct mtk_base_afe *afe)
 
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_APLL12_DIV_I2SIN1]);
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_I2SIN1_M_SEL]);
-	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2]);
+
+	regmap_update_bits(afe->regmap, AUDIO_ENGEN_CON0,
+			   AUDIO_ENGEN_CON0_APLL2_EN_ON, 0);
+	regmap_update_bits(afe->regmap, AFE_APLL2_TUNER_CFG, 0x1, 0);
+
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL_TUNER2]);
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL2]);
+
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2],
+		       afe_priv->clk[MT6878_CLK_TOP_CLK26M]);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2]);
+
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2],
+		       afe_priv->clk[MT6878_CLK_TOP_CLK26M]);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2]);
+
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H],
+		       afe_priv->clk[MT6878_CLK_TOP_CLK26M]);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H]);
 }
 
 static int mt6878_i2sout4_clk_event(struct snd_soc_dapm_widget *w,
