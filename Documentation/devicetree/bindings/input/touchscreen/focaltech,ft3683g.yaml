@@ -11,7 +11,8 @@ maintainers:
 
 description: |
   Capacitive touchscreen controller which reports up to ten fingers. It keeps
-  its firmware in its own flash. It can wake the system with a double tap.
+  its firmware in its own flash. It can wake the system and the panel with a
+  double tap.
 
 allOf:
   - $ref: touchscreen.yaml#
@@ -74,5 +75,6 @@ examples:
             vdd-supply = <&mt6369_vtp>;
             touchscreen-size-x = <1080>;
             touchscreen-size-y = <2392>;
+            panel = <&panel>;
         };
     };
