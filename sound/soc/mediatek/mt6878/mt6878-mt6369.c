@@ -429,6 +429,7 @@ static struct platform_driver mt6878_mt6369_driver = {
 	.driver = {
 		.name = "mt6878-mt6369",
 		.of_match_table = mt6878_mt6369_dt_match,
+		.pm = &snd_soc_pm_ops,
 	},
 	.probe = mt6878_mt6369_dev_probe,
 };
