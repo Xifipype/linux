@@ -26,6 +26,7 @@
 struct mt6369_priv {
 	struct device *dev;
 	struct regmap *regmap;
+	struct mt6369_accdet *accdet;	/* NULL without a headset connector */
 	bool ul_active;		/* capture (uplink) stream powered */
 	bool spk_on;		/* lineout analog output stage powered */
 	bool rcv_on;		/* receiver analog output stage powered */
@@ -1263,8 +1264,20 @@ static const struct snd_kcontrol_new mt6369_snd_controls[] = {
 			   mt6369_put_out_gain, out_gain_tlv),
 };
 
+static int mt6369_set_jack(struct snd_soc_component *cmpnt,
+			   struct snd_soc_jack *jack, void *data)
+{
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	if (!priv->accdet)
+		return -ENODEV;
+
+	return mt6369_accdet_set_jack(priv->accdet, jack);
+}
+
 static const struct snd_soc_component_driver mt6369_soc_component_driver = {
 	.probe			= mt6369_codec_probe,
+	.set_jack		= mt6369_set_jack,
 	.controls		= mt6369_snd_controls,
 	.num_controls		= ARRAY_SIZE(mt6369_snd_controls),
 	.dapm_widgets		= mt6369_dapm_widgets,
@@ -1361,6 +1374,11 @@ static int mt6369_platform_driver_probe(struct platform_device *pdev)
 	priv->regmap = dev_get_regmap(dev->parent, NULL);
 	if (!priv->regmap)
 		return dev_err_probe(dev, -ENODEV, "failed to get parent regmap\n");
+
+	priv->accdet = mt6369_accdet_init(pdev, priv->regmap);
+	if (IS_ERR(priv->accdet))
+		return dev_err_probe(dev, PTR_ERR(priv->accdet),
+				     "failed to set up the accessory detection\n");
 
 	platform_set_drvdata(pdev, priv);
 

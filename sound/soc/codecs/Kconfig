@@ -2861,10 +2861,13 @@ config SND_SOC_MT6369
 	tristate "MediaTek MT6369 Codec"
 	depends on MFD_MTK_SPMI_PMIC
 	depends on MFD_MT6685
+	depends on IIO
+	depends on TYPEC || TYPEC=n
 	help
 	  Enable support for the audio codec inside the MediaTek MT6369 SPMI
 	  sub-PMIC. It provides the downlink (playback) path to the earpiece,
-	  headphone and line-out and the uplink (microphone) capture path.
+	  headphone and line-out, the uplink (microphone) capture path and the
+	  detection of headsets and their buttons.
 
 config SND_SOC_MT6660
 	tristate "Mediatek MT6660 Speaker Amplifier"

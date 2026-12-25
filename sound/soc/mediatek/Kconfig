@@ -80,6 +80,8 @@ config SND_SOC_MT6878
 config SND_SOC_MT6878_MT6369
 	tristate "ASoC Audio driver for MT6878 with MT6369 codec"
 	depends on SND_SOC_MT6878
+	depends on IIO
+	depends on TYPEC || TYPEC=n
 	select SND_SOC_MT6369
 	help
 	  This adds the ASoC machine driver for MediaTek MT6878 boards

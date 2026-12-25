@@ -149,8 +149,19 @@
 /* VAUD28 audio analog supply LDO (bit 0 = enable). */
 #define MT6369_LDO_VAUD28_CON0		0x1c31
 
-/* MTKAIF RX calibration helpers, called by the machine driver at card init. */
+struct mt6369_accdet;
+struct platform_device;
+struct regmap;
 struct snd_soc_component;
+struct snd_soc_jack;
+
+/* Accessory detection, mt6369-accdet.c */
+struct mt6369_accdet *mt6369_accdet_init(struct platform_device *pdev,
+					 struct regmap *regmap);
+int mt6369_accdet_set_jack(struct mt6369_accdet *accdet,
+			   struct snd_soc_jack *jack);
+
+/* MTKAIF RX calibration helpers, called by the machine driver at card init. */
 void mt6369_mtkaif_calibration_enable(struct snd_soc_component *cmpnt);
 void mt6369_mtkaif_calibration_disable(struct snd_soc_component *cmpnt);
 void mt6369_set_mtkaif_calibration_phase(struct snd_soc_component *cmpnt,
