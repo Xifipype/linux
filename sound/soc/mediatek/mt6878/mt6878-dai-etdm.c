@@ -173,15 +173,19 @@ static int mt6878_i2sout4_clk_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
-/* connection-matrix mixers: route the DL1 memif into ETDM_OUT4 */
+/* connection-matrix mixers: route DL1 or modem PCM 1 Capture into ETDM_OUT4 */
 static const struct snd_kcontrol_new mtk_i2sout4_ch1_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN_I2SOUT4_CH1,
 				    I_DL1_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN_I2SOUT4_CH1_PCM,
+				    I_PCM_1_CAP_CH1, 1, 0),
 };
 
 static const struct snd_kcontrol_new mtk_i2sout4_ch2_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN_I2SOUT4_CH2,
 				    I_DL1_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN_I2SOUT4_CH2_PCM,
+				    I_PCM_1_CAP_CH1, 1, 0),
 };
 
 static const struct snd_soc_dapm_widget mtk_dai_i2sout4_widgets[] = {
@@ -205,6 +209,8 @@ static const struct snd_soc_dapm_widget mtk_dai_i2sout4_widgets[] = {
 static const struct snd_soc_dapm_route mtk_dai_i2sout4_routes[] = {
 	{"I2SOUT4_CH1", "DL1_CH1", "DL1"},
 	{"I2SOUT4_CH2", "DL1_CH2", "DL1"},
+	{"I2SOUT4_CH1", "PCM_1_CAP_CH1", "PCM 1 Capture"},
+	{"I2SOUT4_CH2", "PCM_1_CAP_CH1", "PCM 1 Capture"},
 
 	{"I2SOUT4", NULL, "I2SOUT4_CH1"},
 	{"I2SOUT4", NULL, "I2SOUT4_CH2"},

@@ -251,8 +251,13 @@ void mtk_ovl_enable_vblank(struct device *dev)
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
 	writel(0x0, ovl->regs + DISP_REG_OVL_INTSTA);
-	writel_relaxed(ovl->video_mode ? OVL_FME_START_INT : OVL_FME_CPL_INT,
-		       ovl->regs + DISP_REG_OVL_INTEN);
+	/*
+	 * Always fire vblank on frame completion (OVL_FME_CPL_INT, start of
+	 * VBLANK) rather than frame start: firing on OVL_FME_START_INT flips
+	 * OVL_L0_ADDR mid-scanout and releases the active buffer back to the
+	 * GPU too early, causing severe tearing and compositor flicker.
+	 */
+	writel_relaxed(OVL_FME_CPL_INT, ovl->regs + DISP_REG_OVL_INTEN);
 }
 
 void mtk_ovl_disable_vblank(struct device *dev)

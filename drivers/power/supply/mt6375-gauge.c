@@ -63,6 +63,15 @@
 #define MT6375_FGADC_CUR_LSB_NA		610352
 
 /*
+ * Hardware power-on Zero-Current Voltage (ZCV) latched by the PMIC AUXADC
+ * before the AP/modem boot load starts. Bit 15 is RDY, bits 14:0 are the
+ * 15-bit ADC value scaled as (raw * 1840 * 40 * 100) / 32768 uV.
+ */
+#define MT6375_REG_AUXADC_PWRON_PCHR	0x40C
+#define MT6375_PWRON_PCHR_RDY		BIT(15)
+#define MT6375_PWRON_PCHR_MASK		GENMASK(14, 0)
+
+/*
  * Below this current magnitude the cell is treated as resting, so the OCV
  * estimate is trustworthy and the coulomb tracker is re-anchored to it.
  */
@@ -343,6 +352,31 @@ static int mt6375_gauge_ocv_soc(struct mt6375_gauge_data *ddata)
 	return clamp(ret, 0, 100);
 }
 
+/* Read hardware power-on Zero-Current Voltage (ZCV) in microvolts. */
+static int mt6375_gauge_get_pwron_zcv(struct mt6375_gauge_data *ddata, int *uV)
+{
+	u8 buf[2];
+	u16 raw;
+	int ret, val;
+
+	ret = regmap_bulk_read(ddata->regmap, MT6375_REG_AUXADC_PWRON_PCHR,
+			       buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	raw = buf[0] | (buf[1] << 8);
+	if (!(raw & MT6375_PWRON_PCHR_RDY))
+		return -ENODATA;
+
+	val = div_s64((s64)(raw & MT6375_PWRON_PCHR_MASK) * 1840 * 40 * 100,
+		      32768);
+	if (val < 3200000 || val > 4600000)
+		return -ERANGE;
+
+	*uV = val;
+	return 0;
+}
+
 static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 {
 	int ocv_soc, ibat, full_uah, soc;
@@ -366,21 +400,32 @@ static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 	/*
 	 * Re-anchor to the OCV estimate on the first read and whenever the cell
 	 * has rested long enough for its voltage to relax: OCV is trustworthy
-	 * there. Otherwise hold the anchor and add the charge that has flowed
-	 * since, measured by the coulomb counter.
+	 * there. On the very first read after boot, prefer the hardware PWRON
+	 * ZCV (latched before CPU/modem boot load sags VBAT) if valid.
 	 */
 	if (ret || abs(ibat) >= MT6375_GAUGE_REST_UA)
 		ddata->rest_since = 0;
 	else if (!ddata->rest_since)
 		ddata->rest_since = jiffies ?: 1;
 
-	if (!ddata->cc_anchored ||
-	    (ddata->rest_since &&
-	     time_after(jiffies, ddata->rest_since +
-			msecs_to_jiffies(MT6375_GAUGE_RELAX_MS)))) {
-		ddata->anchor_soc = ocv_soc;
+	if (!ddata->cc_anchored) {
+		int zcv_uv, zcv_soc = ocv_soc;
+
+		if (!mt6375_gauge_get_pwron_zcv(ddata, &zcv_uv)) {
+			int s = power_supply_batinfo_ocv2cap(ddata->info,
+							     zcv_uv, 25);
+			if (s >= 0)
+				zcv_soc = clamp(s, 0, 100);
+		}
+		ddata->anchor_soc = zcv_soc;
 		ddata->anchor_charge_uah = charge_uah;
 		ddata->cc_anchored = true;
+		soc = zcv_soc;
+	} else if (ddata->rest_since &&
+		   time_after(jiffies, ddata->rest_since +
+			      msecs_to_jiffies(MT6375_GAUGE_RELAX_MS))) {
+		ddata->anchor_soc = ocv_soc;
+		ddata->anchor_charge_uah = charge_uah;
 		soc = ocv_soc;
 	} else {
 		soc = ddata->anchor_soc +
