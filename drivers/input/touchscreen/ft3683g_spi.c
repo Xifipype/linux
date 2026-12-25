@@ -6,6 +6,7 @@
  * The controller runs from its own flash, the driver loads no firmware.
  */
 
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
@@ -16,6 +17,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm.h>
+#include <linux/power_supply.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -33,6 +35,7 @@
 #define FTS_CMD_READ_CRC		(0x80 | 0x20)
 
 #define FTS_REG_TOUCH_DATA		0x01
+#define FTS_REG_CHARGER_MODE		0x8B
 #define FTS_REG_CHIP_ID_H		0xA3
 #define FTS_REG_CHIP_ID_L		0x9F
 #define FTS_REG_POWER_MODE		0xA5
@@ -73,6 +76,10 @@ struct ft3683g_ts {
 	u32 max_touches;
 	struct drm_panel_follower follower;
 	struct work_struct wake_work;
+	struct notifier_block psy_nb;
+	struct work_struct charger_work;
+	struct mutex state_lock;	/* protects the states below */
+	bool charger;
 	bool asleep;
 	bool gesture;		/* asleep, but still looks for the double tap */
 };
@@ -382,6 +389,8 @@ static irqreturn_t ft3683g_irq_thread(int irq, void *data)
 
 static void ft3683g_sleep(struct ft3683g_ts *ts)
 {
+	guard(mutex)(&ts->state_lock);
+
 	if (ts->asleep)
 		return;
 
@@ -404,6 +413,8 @@ static int ft3683g_wake(struct ft3683g_ts *ts)
 {
 	int ret;
 
+	guard(mutex)(&ts->state_lock);
+
 	if (!ts->asleep)
 		return 0;
 
@@ -421,9 +432,48 @@ static int ft3683g_wake(struct ft3683g_ts *ts)
 			return ret;
 	}
 
+	if (ts->charger)
+		ft3683g_write_reg(ts, FTS_REG_CHARGER_MODE, 1);
+
 	ts->asleep = false;
 	enable_irq(ts->spi->irq);
 	return 0;
+}
+
+/* The firmware filters the noise of a charger when it knows of it */
+static void ft3683g_charger_work(struct work_struct *work)
+{
+	struct ft3683g_ts *ts = container_of(work, struct ft3683g_ts,
+					     charger_work);
+	bool charger = power_supply_is_system_supplied() > 0;
+
+	guard(mutex)(&ts->state_lock);
+
+	if (ts->charger == charger)
+		return;
+
+	ts->charger = charger;
+	if (!ts->asleep)
+		ft3683g_write_reg(ts, FTS_REG_CHARGER_MODE, charger);
+}
+
+static int ft3683g_psy_changed(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	struct ft3683g_ts *ts = container_of(nb, struct ft3683g_ts, psy_nb);
+
+	if (event == PSY_EVENT_PROP_CHANGED)
+		queue_work(system_freezable_wq, &ts->charger_work);
+
+	return NOTIFY_OK;
+}
+
+static void ft3683g_unreg_psy(void *data)
+{
+	struct ft3683g_ts *ts = data;
+
+	power_supply_unreg_notifier(&ts->psy_nb);
+	cancel_work_sync(&ts->charger_work);
 }
 
 static void ft3683g_wake_work(struct work_struct *work)
@@ -487,6 +537,7 @@ static int ft3683g_probe(struct spi_device *spi)
 		ts->max_touches = FTS_MAX_TOUCH_POINTS;
 
 	mutex_init(&ts->bus_lock);
+	mutex_init(&ts->state_lock);
 	spi_set_drvdata(spi, ts);
 
 	ts->tx_buf = devm_kzalloc(dev, FTS_MAX_BUS_BUF, GFP_KERNEL);
@@ -570,6 +621,18 @@ static int ft3683g_probe(struct spi_device *spi)
 	ret = input_register_device(ts->input);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register input device\n");
+
+	if (IS_ENABLED(CONFIG_POWER_SUPPLY)) {
+		INIT_WORK(&ts->charger_work, ft3683g_charger_work);
+		ts->psy_nb.notifier_call = ft3683g_psy_changed;
+		ret = power_supply_reg_notifier(&ts->psy_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, ft3683g_unreg_psy, ts);
+		if (ret)
+			return ret;
+		queue_work(system_freezable_wq, &ts->charger_work);
+	}
 
 	/* Double tap to wake is off until user space asks for it */
 	device_set_wakeup_capable(dev, true);
