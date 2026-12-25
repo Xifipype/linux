@@ -533,6 +533,8 @@ static const struct power_supply_desc mt6375_gauge_psy_desc = {
 	.num_properties	= ARRAY_SIZE(mt6375_gauge_properties),
 	.get_property	= mt6375_gauge_get_property,
 	.external_power_changed = power_supply_changed,
+	/* "battery-thermal" exists already, and the temperature comes from it */
+	.no_thermal	= true,
 };
 
 static int mt6375_gauge_probe(struct platform_device *pdev)
