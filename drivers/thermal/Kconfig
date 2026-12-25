@@ -498,6 +498,17 @@ config FREQ_LIMIT_COOLING
 
 	  If built as a module, it will be called freq_limit_cooling.
 
+config GALAGA_SKIN_THERMAL
+	tristate "Skin temperature of the Nothing CMF Phone 2 Pro"
+	depends on THERMAL_OF && IIO
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  This estimates the temperature on the outside of the CMF Phone 2 Pro
+	  from the thermistors on its board. The speed of the CPU and the GPU
+	  and the charge current are limited when the phone gets hot.
+
+	  If built as a module, it will be called galaga_skin_thermal.
+
 menu "Qualcomm thermal drivers"
 depends on (ARCH_QCOM && OF) || COMPILE_TEST
 source "drivers/thermal/qcom/Kconfig"
