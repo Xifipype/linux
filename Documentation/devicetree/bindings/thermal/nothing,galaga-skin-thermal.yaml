@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/nothing,galaga-skin-thermal.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Skin temperature of the Nothing CMF Phone 2 Pro
+
+maintainers:
+  - Daniel Lezcano <daniel.lezcano@kernel.org>
+
+description:
+  The phone has no sensor on its outside. The temperature of the front, the
+  frame and the back is estimated from thermistors on the board, and the hottest
+  of them is the temperature that the user can touch.
+
+$ref: thermal-sensor.yaml#
+
+properties:
+  compatible:
+    const: nothing,galaga-skin-thermal
+
+  "#thermal-sensor-cells":
+    const: 0
+
+  io-channels:
+    maxItems: 6
+
+  io-channel-names:
+    items:
+      - const: board
+      - const: wifi
+      - const: camera
+      - const: charger
+      - const: ap
+      - const: nrpa
+
+required:
+  - compatible
+  - "#thermal-sensor-cells"
+  - io-channels
+  - io-channel-names
+
+additionalProperties: false
+
+examples:
+  - |
+    skin {
+        compatible = "nothing,galaga-skin-thermal";
+        #thermal-sensor-cells = <0>;
+        io-channels = <&board_ntc>, <&wifi_ntc>, <&camera_ntc>,
+                      <&charger_ntc>, <&ap_ntc>, <&nrpa_ntc>;
+        io-channel-names = "board", "wifi", "camera",
+                           "charger", "ap", "nrpa";
+    };
