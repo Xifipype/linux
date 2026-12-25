@@ -61,6 +61,16 @@ SND_SOC_DAILINK_DEFS(i2s_out4,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(speaker_sense,
+	DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(i2s_in4,
+	DAILINK_COMP_ARRAY(COMP_CPU("I2SIN4")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct snd_soc_dai_link_component i2s_out4_spk_codec;
 
 /*
@@ -201,7 +211,7 @@ static int mt6878_i2s_out4_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 }
 
 /*
- * There is no active speaker protection. Allow only the lowest steps of the
+ * This volume needs no speaker protection. Allow only the lowest steps of the
  * amplifier: the TFA9873 stays 6 dB below the gain that the vendor uses together
  * with a protection algorithm.
  */
@@ -273,6 +283,24 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 		.no_pcm = 1,
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(pcm_1),
+	},
+	/* what the speaker amplifier measures, for a speaker protection */
+	{
+		.name = "Speaker_Sense",
+		.stream_name = "Speaker_Sense",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
+			    SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(speaker_sense),
+	},
+	{
+		.name = "I2SIN4 BE",
+		.no_pcm = 1,
+		.capture_only = 1,
+		.ignore_suspend = 1,
+		.be_hw_params_fixup = mt6878_i2s_out4_hw_params_fixup,
+		SND_SOC_DAILINK_REG(i2s_in4),
 	},
 };
 
