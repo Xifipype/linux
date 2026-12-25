@@ -100,15 +100,21 @@ struct mt6375_gauge_data {
 	/* Serialises the coulomb-counter latch-read-release sequence. */
 	struct mutex car_lock;
 
+	/* Accumulated charge when user space was last told after a sleep */
+	s64 notified_uah;
+
 	/* Coulomb tracker anchor, captured at rest from the OCV estimate. */
 	bool cc_anchored;
 	int anchor_soc;
 	s64 anchor_charge_uah;
 	/* When the current last dropped below MT6375_GAUGE_REST_UA, or 0 */
 	unsigned long rest_since;
+	/* Protects the tracker, which every reader of the capacity moves on */
+	struct mutex soc_lock;
 
-	/* Accumulated charge when user space was last told after a sleep */
-	s64 notified_uah;
+	/* The charger stops at the end and starts again below the start */
+	int charge_start;
+	int charge_end;
 };
 
 /* Returns battery terminal voltage in microvolts */
@@ -373,6 +379,8 @@ static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 	s64 charge_uah;
 	int ret;
 
+	guard(mutex)(&ddata->soc_lock);
+
 	ocv_soc = mt6375_gauge_ocv_soc(ddata);
 	if (ocv_soc < 0)
 		return ocv_soc;
@@ -461,6 +469,10 @@ static int mt6375_gauge_get_property(struct power_supply *psy,
 	s64 charge_uah;
 	int ret;
 
+	/* The charger can ask as soon as this is registered */
+	if (!info)
+		return -EAGAIN;
+
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		ret = mt6375_gauge_get_status(ddata, &val->intval);
@@ -513,10 +525,46 @@ static int mt6375_gauge_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
 		val->intval = info->voltage_min_design_uv;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = ddata->charge_start;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = ddata->charge_end;
+		break;
 	default:
 		return -EINVAL;
 	}
 	return 0;
+}
+
+static int mt6375_gauge_set_property(struct power_supply *psy,
+				     enum power_supply_property psp,
+				     const union power_supply_propval *val)
+{
+	struct mt6375_gauge_data *ddata = power_supply_get_drvdata(psy);
+
+	if (val->intval < 0 || val->intval > 100)
+		return -EINVAL;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		ddata->charge_start = val->intval;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (!val->intval)
+			return -EINVAL;
+		ddata->charge_end = val->intval;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int mt6375_gauge_property_is_writeable(struct power_supply *psy,
+					      enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
 }
 
 static enum power_supply_property mt6375_gauge_properties[] = {
@@ -532,6 +580,8 @@ static enum power_supply_property mt6375_gauge_properties[] = {
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static const struct power_supply_desc mt6375_gauge_psy_desc = {
@@ -540,6 +590,8 @@ static const struct power_supply_desc mt6375_gauge_psy_desc = {
 	.properties	= mt6375_gauge_properties,
 	.num_properties	= ARRAY_SIZE(mt6375_gauge_properties),
 	.get_property	= mt6375_gauge_get_property,
+	.set_property	= mt6375_gauge_set_property,
+	.property_is_writeable = mt6375_gauge_property_is_writeable,
 	.external_power_changed = power_supply_changed,
 	/* "battery-thermal" exists already, and the temperature comes from it */
 	.no_thermal	= true,
@@ -577,6 +629,9 @@ static int mt6375_gauge_probe(struct platform_device *pdev)
 
 	ddata->dev = dev;
 	mutex_init(&ddata->car_lock);
+	mutex_init(&ddata->soc_lock);
+	ddata->charge_start = 95;
+	ddata->charge_end = 100;
 
 	ddata->regmap = dev_get_regmap(dev->parent, NULL);
 	if (!ddata->regmap)
