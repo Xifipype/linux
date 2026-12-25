@@ -15,6 +15,7 @@ properties:
       - const: fcs,fsa4480
       - items:
           - enum:
+              - halomicro,hl5280
               - ocs,ocp96011
           - const: fcs,fsa4480
 
