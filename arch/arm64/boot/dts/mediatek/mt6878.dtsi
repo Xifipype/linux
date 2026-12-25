@@ -1161,6 +1161,97 @@
 			power-domains = <&spm MT6878_POWER_DOMAIN_DISP>;
 		};
 
+		vdecsys: clock-controller@1602f000 {
+			compatible = "mediatek,mt6878-vdecsys", "syscon";
+			reg = <0x1602f000 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		vencsys: clock-controller@17000000 {
+			compatible = "mediatek,mt6878-vencsys", "syscon";
+			reg = <0x17000000 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * Everything that powers up the video codecs or the processor
+		 * that runs them, to enable or disable it as a whole.
+		 */
+		vcodec_bus: vcodec-bus {
+			compatible = "simple-bus";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+			status = "disabled";
+
+			vdec: video-codec@16000000 {
+				compatible = "mediatek,mt6878-vcodec-dec";
+				reg = <0x16000000 0x1000>;
+				clocks = <&vdecsys CLK_VDE2_VDEC_CKEN>;
+				iommus = <&disp_iommu 0x2a2>;
+				power-domains = <&spm MT6878_POWER_DOMAIN_VDEC>;
+				mediatek,larb = <&smi_larb4>;
+				mediatek,vcp = <&vcp>;
+			};
+
+			smi_larb4: smi@1602e000 {
+				compatible = "mediatek,mt6878-smi-larb";
+				reg = <0x1602e000 0x1000>;
+				mediatek,smi = <&smi_common_disp>;
+				mediatek,larb-id = <4>;
+				clocks = <&vdecsys CLK_VDE2_LARB_CKEN>,
+					 <&vdecsys CLK_VDE2_LARB_CKEN>;
+				clock-names = "apb", "smi";
+				power-domains = <&spm MT6878_POWER_DOMAIN_VDEC>;
+			};
+
+			smi_larb7: smi@17010000 {
+				compatible = "mediatek,mt6878-smi-larb";
+				reg = <0x17010000 0x1000>;
+				mediatek,smi = <&smi_common_disp>;
+				mediatek,larb-id = <7>;
+				clocks = <&vencsys CLK_VEN1_CKE0_LARB>,
+					 <&vencsys CLK_VEN1_CKE1_VENC>;
+				clock-names = "apb", "smi";
+				power-domains = <&spm MT6878_POWER_DOMAIN_VENC>;
+			};
+
+			venc: video-codec@17020000 {
+				compatible = "mediatek,mt6878-vcodec-enc";
+				reg = <0x17020000 0x6000>;
+				clocks = <&vencsys CLK_VEN1_CKE1_VENC>;
+				/* 250 MHz, the lowest operating point */
+				assigned-clocks = <&topckgen CLK_TOP_VENC_SEL>;
+				assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D5_D2>;
+				iommus = <&disp_iommu 0x2a3>;
+				power-domains = <&spm MT6878_POWER_DOMAIN_VENC>;
+				mediatek,larb = <&smi_larb7>;
+				mediatek,vcp = <&vcp>;
+			};
+
+			vcp: remoteproc@1ec24000 {
+				compatible = "mediatek,mt6878-vcp";
+				reg = <0x1ec24000 0x1000>,
+				      <0x1ec30000 0x1000>,
+				      <0x1ecfb000 0x5000>;
+				reg-names = "cfg", "core", "mbox";
+				interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 203 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 204 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 200 IRQ_TYPE_LEVEL_HIGH 0>;
+				interrupt-names = "mbox0", "mbox1", "mbox2",
+						  "mbox3", "mbox4", "wdt";
+				clocks = <&topckgen CLK_TOP_MMUP_SEL>,
+					 <&topckgen CLK_TOP_MAINPLL_D3>,
+					 <&topckgen CLK_TOP_TCK_26M_MX9>;
+				clock-names = "sel", "main", "26m";
+				iommus = <&disp_iommu 0x2a1>;
+				power-domains = <&spm MT6878_POWER_DOMAIN_MM_PROC>;
+			};
+		};
+
 		/*
 		 * Display M4U (IOMMU). Added ONLY so the GCE/CMDQ can fetch its
 		 * command buffer through a translating domain (the buffer is
@@ -1363,8 +1454,8 @@
 				};
 
 				/*
-				 * DISP and MM_PROC sit below MM_INFRA, which only the
-				 * hardware voter can switch.
+				 * These sit below MM_INFRA, which only the hardware
+				 * voter can switch.
 				 */
 				power-domain@MT6878_POWER_DOMAIN_DISP {
 					reg = <MT6878_POWER_DOMAIN_DISP>;
@@ -1415,8 +1506,29 @@
 					};
 				};
 
+				power-domain@MT6878_POWER_DOMAIN_VDEC {
+					reg = <MT6878_POWER_DOMAIN_VDEC>;
+					clocks = <&topckgen CLK_TOP_VDEC_SEL>,
+						 <&vdecsys CLK_VDE2_LARB_CKEN>;
+					clock-names = "vdec", "vdec-0";
+					mediatek,infracfg = <&infracfg_ao>;
+					power-domains = <&hwv_spm MT6878_HWV_POWER_DOMAIN_MM_INFRA>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT6878_POWER_DOMAIN_VENC {
+					reg = <MT6878_POWER_DOMAIN_VENC>;
+					clocks = <&topckgen CLK_TOP_VENC_SEL>;
+					clock-names = "venc";
+					mediatek,infracfg = <&infracfg_ao>;
+					power-domains = <&hwv_spm MT6878_HWV_POWER_DOMAIN_MM_INFRA>;
+					#power-domain-cells = <0>;
+				};
+
 				power-domain@MT6878_POWER_DOMAIN_MM_PROC {
 					reg = <MT6878_POWER_DOMAIN_MM_PROC>;
+					clocks = <&topckgen CLK_TOP_MMUP_SEL>;
+					clock-names = "mmup";
 					mediatek,infracfg-nao = <&vlpcfg>;
 					power-domains = <&hwv_spm MT6878_HWV_POWER_DOMAIN_MM_INFRA>;
 					#power-domain-cells = <0>;
