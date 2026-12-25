@@ -20,6 +20,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/string.h>
+#include <linux/thermal.h>
 #include <linux/workqueue.h>
 
 #define MT6375_REG_TM_PASSCODE	0x107
@@ -159,6 +160,9 @@ enum mt6375_chg_temp_zone {
 	MT6375_ZONE_MAX
 };
 
+/* Most charge currents that can be given for cooling */
+#define MT6375_COOL_MAX		8
+
 /* Charge limits for one zone; a zero current means no charging */
 struct mt6375_chg_limits {
 	int ichg_ua;
@@ -194,6 +198,14 @@ struct mt6375_chg_data {
 	bool hiz;	/* another charger uses the input */
 	bool held;	/* charged up to the limit that the user has set */
 	struct mt6375_chg_limits limits[MT6375_ZONE_MAX];
+
+	/*
+	 * Cooling state 0 is no limit. The states after it are the charge
+	 * currents in cool_ua, and the last one also turns off the input.
+	 */
+	unsigned long cool_state;
+	int num_cool;
+	u32 cool_ua[MT6375_COOL_MAX];
 };
 
 static int mt6375_chg_field_get(struct mt6375_chg_data *ddata,
@@ -421,7 +433,7 @@ static int mt6375_chg_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = mt6375_chg_get_online(ddata, &val->intval);
-		if (ddata->hiz)
+		if (ddata->hiz || ddata->cool_state > ddata->num_cool)
 			val->intval = 0;
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
@@ -452,23 +464,27 @@ static int mt6375_chg_get_property(struct power_supply *psy,
 }
 
 /*
- * Program what the temperature of the battery, the charge limit and
- * another charger on the same input leave. Call with temp_lock held.
+ * Program what the temperature of the battery, the cooling state, the charge
+ * limit and another charger on the same input leave. Call with temp_lock held.
  */
 static int mt6375_chg_apply(struct mt6375_chg_data *ddata)
 {
 	const struct mt6375_chg_limits *lim = &ddata->limits[ddata->zone];
-	int ret;
+	bool input_off = ddata->hiz || ddata->cool_state > ddata->num_cool;
+	int ret, ichg = lim->ichg_ua;
 
-	if (!lim->ichg_ua || ddata->held || ddata->hiz) {
+	if (ddata->cool_state && !input_off)
+		ichg = min_t(int, ichg, ddata->cool_ua[ddata->cool_state - 1]);
+
+	if (!ichg || ddata->held || input_off) {
 		ret = mt6375_chg_field_set(ddata, F_CHG_EN, 0);
-		return ret ?: mt6375_chg_field_set(ddata, F_HZ, ddata->hiz);
+		return ret ?: mt6375_chg_field_set(ddata, F_HZ, input_off);
 	}
 
 	ret = mt6375_chg_field_set(ddata, F_HZ, 0);
 	if (ret)
 		return ret;
-	ret = mt6375_chg_set_value(ddata, F_ICHG, lim->ichg_ua);
+	ret = mt6375_chg_set_value(ddata, F_ICHG, ichg);
 	if (ret)
 		return ret;
 	ret = mt6375_chg_set_value(ddata, F_CV, lim->cv_uv);
@@ -688,6 +704,11 @@ static int mt6375_chg_otg_enable(struct regulator_dev *rdev)
 	struct mt6375_chg_data *ddata = rdev_get_drvdata(rdev);
 	int ret;
 
+	guard(mutex)(&ddata->temp_lock);
+
+	if (ddata->cool_state > ddata->num_cool)
+		return -EBUSY;
+
 	ret = mt6375_chg_set_boost_params(ddata, true);
 	if (ret)
 		return ret;
@@ -755,6 +776,84 @@ static int mt6375_chg_init_otg_regulator(struct mt6375_chg_data *ddata)
 		return dev_err_probe(ddata->dev, PTR_ERR(rdev),
 				     "Failed to register OTG VBUS regulator\n");
 	return 0;
+}
+
+static int mt6375_chg_get_max_state(struct thermal_cooling_device *cdev,
+				    unsigned long *state)
+{
+	struct mt6375_chg_data *ddata = cdev->devdata;
+
+	*state = ddata->num_cool + 1;
+	return 0;
+}
+
+static int mt6375_chg_get_cur_state(struct thermal_cooling_device *cdev,
+				    unsigned long *state)
+{
+	struct mt6375_chg_data *ddata = cdev->devdata;
+
+	*state = ddata->cool_state;
+	return 0;
+}
+
+static int mt6375_chg_set_cur_state(struct thermal_cooling_device *cdev,
+				    unsigned long state)
+{
+	struct mt6375_chg_data *ddata = cdev->devdata;
+	unsigned long old;
+	int ret, ret2 = 0;
+
+	if (state > ddata->num_cool + 1)
+		return -EINVAL;
+
+	scoped_guard(mutex, &ddata->temp_lock) {
+		old = ddata->cool_state;
+		ddata->cool_state = state;
+		ret = mt6375_chg_apply(ddata);
+		/* VBUS for a USB device goes through the same connector */
+		if (state > ddata->num_cool)
+			ret2 = regmap_clear_bits(ddata->regmap, MT6375_REG_CHG_TOP1,
+						 MT6375_OTG_EN_MASK);
+	}
+	/* While a supply is there, temp_work repeats it */
+	if (ret || ret2)
+		dev_err(ddata->dev, "Failed to limit the charge current\n");
+
+	if (state == old)
+		return 0;
+	if (state > ddata->num_cool)
+		dev_warn(ddata->dev, "Too hot, USB power is off\n");
+	power_supply_changed(ddata->psy);
+
+	return ret ?: ret2;
+}
+
+static const struct thermal_cooling_device_ops mt6375_chg_cooling_ops = {
+	.get_max_state = mt6375_chg_get_max_state,
+	.get_cur_state = mt6375_chg_get_cur_state,
+	.set_cur_state = mt6375_chg_set_cur_state,
+};
+
+static void mt6375_chg_init_cooling(struct mt6375_chg_data *ddata)
+{
+	static const char prop[] = "cooling-charge-current-microamp";
+	struct thermal_cooling_device *cdev;
+	int num = device_property_count_u32(ddata->dev, prop);
+
+	if (num == -EINVAL)
+		return;
+	if (num < 1 || num > MT6375_COOL_MAX ||
+	    device_property_read_u32_array(ddata->dev, prop, ddata->cool_ua, num)) {
+		dev_err(ddata->dev, "Invalid %s\n", prop);
+		return;
+	}
+	ddata->num_cool = num;
+
+	/* A phone that gets warm is better than one that does not charge */
+	cdev = devm_thermal_of_cooling_device_register(ddata->dev, 0, "mt6375-charger",
+						       ddata, &mt6375_chg_cooling_ops);
+	if (IS_ERR(cdev))
+		dev_err(ddata->dev, "No cooling device: %pe\n", cdev);
 }
 
 /*
@@ -941,7 +1040,7 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 	bool held = false, old_held;
 	int ret, online = 0;
 
-	mutex_lock(&ddata->temp_lock);
+	/* Only this work writes zone and held */
 	old_zone = ddata->zone;
 	old_held = ddata->held;
 	zone = old_zone;
@@ -965,7 +1064,12 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 	schedule_delayed_work(&ddata->temp_work,
 			      msecs_to_jiffies(MT6375_TEMP_POLL_MS));
 apply:
-	/* Also without a change, in case it failed the last time */
+	/*
+	 * Also without a change, in case it failed the last time. The lock is not
+	 * held above, because the battery reads a thermal zone and thermal zones
+	 * call the cooling device, which takes the lock.
+	 */
+	mutex_lock(&ddata->temp_lock);
 	ddata->zone = zone;
 	ddata->held = held;
 	ret = mt6375_chg_apply(ddata);
@@ -1092,6 +1196,8 @@ static int mt6375_chg_probe(struct platform_device *pdev)
 	ret = mt6375_chg_init_otg_regulator(ddata);
 	if (ret)
 		return ret;
+
+	mt6375_chg_init_cooling(ddata);
 
 	ret = mt6375_chg_request_irq(ddata, "attach");
 	if (ret)
