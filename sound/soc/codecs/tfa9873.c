@@ -8,6 +8,11 @@
  * at the lowest gain and leaves the boost converter off: the output never
  * exceeds the battery voltage.
  *
+ * A speaker protection in user space gets more with "Speaker Protected Playback
+ * Volume". It has to write that control again and again; when it stops, the
+ * watchdog here goes back to the unprotected gain. The module parameter
+ * protected_gain sets how far this may go, 0 turns it off.
+ *
  * Optimal settings and sequences are from the vendor driver:
  * Copyright (C) 2014-2020 NXP Semiconductors, All Rights Reserved.
  * Copyright 2020 GOODIX
@@ -15,11 +20,14 @@
 
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
@@ -28,6 +36,7 @@
 #define TFA9873_PWDN			BIT(0)
 #define TFA9873_I2CR			BIT(1)
 #define TFA9873_AMPE			BIT(3)
+#define TFA9873_DCA			BIT(4)	/* boost converter */
 #define TFA9873_SYS_CTRL1		0x01
 #define TFA9873_MANSCONF		BIT(2)
 #define TFA9873_AUD_CTRL		0x02
@@ -47,14 +56,34 @@
 					 TFA9873_IRQ_OCPR | TFA9873_IRQ_UVDS)
 #define TFA9873_GAIN			0x5f
 #define TFA9873_TDMSPKG_SHIFT		6	/* attenuation from 21 dB, 1 dB steps */
+#define TFA9873_TDMSPKG_MASK		GENMASK(9, 6)
+#define TFA9873_TDMSPKG_MAX		15
 #define TFA9873_KEY2			0xa0
+#define TFA9873_MTP_STATUS		0xf0
+#define TFA9873_MTPEX			BIT(1)	/* speaker calibrated in the factory */
+#define TFA9873_MTP_R25C		0xf5	/* resistance at 25 degrees in mOhm */
 #define TFA9873_KEY2_SEED		0xfb
+
+#define TFA9873_PROTECTED_MAX		9	/* 15 dB, the gain of the vendor */
+#define TFA9873_WATCHDOG_MS		50
+
+static unsigned int protected_gain;
+module_param(protected_gain, uint, 0644);
+MODULE_PARM_DESC(protected_gain, "dB above 6 dB that a running speaker protection may use, up to 9 (default 0, off)");
 
 struct tfa9873 {
 	struct device *dev;
 	struct regmap *regmap;
 	unsigned int rev;
 	unsigned int audfs;	/* code of the sample rate */
+	unsigned int resistance;	/* of the speaker, in mOhm */
+
+	struct mutex lock;		/* protects the fields below */
+	struct delayed_work watchdog;
+	unsigned int gain;		/* dB above 6 dB, without protection */
+	unsigned int protected;		/* the same while protected, 0 = not */
+	bool running;
+	bool fault;			/* no protected gain until restarted */
 };
 
 struct tfa9873_field {
@@ -115,7 +144,7 @@ static const struct tfa9873_field tfa9873_fields[] = {
 	{ 0x76, GENMASK(14, 9), 0x2f << 9 },	/* boost: output voltage */
 	{ 0x85, BIT(1), 0 },
 	{ 0x87, BIT(9), 0 },			/* no DC filter */
-	{ TFA9873_GAIN, GENMASK(9, 6), 15 << TFA9873_TDMSPKG_SHIFT },
+	{ TFA9873_GAIN, TFA9873_TDMSPKG_MASK, 15 << TFA9873_TDMSPKG_SHIFT },
 	{ TFA9873_SYS_CTRL1, TFA9873_MANSCONF, TFA9873_MANSCONF },
 };
 
@@ -161,9 +190,64 @@ static int tfa9873_init(struct tfa9873 *tfa)
 				  tfa->audfs);
 }
 
+static int tfa9873_write_gain(struct tfa9873 *tfa, unsigned int gain)
+{
+	return regmap_update_bits(tfa->regmap, TFA9873_GAIN, TFA9873_TDMSPKG_MASK,
+				  (TFA9873_TDMSPKG_MAX - gain) << TFA9873_TDMSPKG_SHIFT);
+}
+
+/* The boost converter only runs while the gain is protected */
+static int tfa9873_protect(struct tfa9873 *tfa, unsigned int gain)
+{
+	int ret;
+
+	lockdep_assert_held(&tfa->lock);
+
+	if (gain == tfa->protected)
+		return 0;
+
+	if (gain && !tfa->protected) {
+		ret = regmap_set_bits(tfa->regmap, TFA9873_SYS_CTRL0, TFA9873_DCA);
+		if (ret)
+			return ret;
+	}
+	/* let the watchdog clean up if the next write fails */
+	tfa->protected = max(tfa->protected, gain);
+	ret = tfa9873_write_gain(tfa, gain ?: tfa->gain);
+	if (ret)
+		return ret;
+	if (!gain) {
+		ret = regmap_clear_bits(tfa->regmap, TFA9873_SYS_CTRL0, TFA9873_DCA);
+		if (ret)
+			return ret;
+	}
+	tfa->protected = gain;
+
+	return 1;
+}
+
+static void tfa9873_watchdog(struct work_struct *work)
+{
+	struct tfa9873 *tfa = container_of(to_delayed_work(work), struct tfa9873,
+					   watchdog);
+
+	guard(mutex)(&tfa->lock);
+	if (!tfa->protected)
+		return;
+
+	dev_warn_ratelimited(tfa->dev, "speaker protection stopped, reducing the gain\n");
+	if (tfa9873_protect(tfa, 0) < 0)
+		mod_delayed_work(system_highpri_wq, &tfa->watchdog,
+				 msecs_to_jiffies(TFA9873_WATCHDOG_MS / 5));
+}
+
 static int tfa9873_stop(struct tfa9873 *tfa)
 {
 	int ret;
+
+	tfa->running = false;
+	/* The next stream starts unprotected. If this fails, the watchdog tries again */
+	tfa9873_protect(tfa, 0);
 
 	ret = regmap_set_bits(tfa->regmap, TFA9873_SYS_CTRL0, TFA9873_PWDN);
 	if (ret)
@@ -186,6 +270,10 @@ static int tfa9873_start(struct tfa9873 *tfa)
 		ret = tfa9873_init(tfa);
 		if (ret)
 			return ret;
+		tfa->protected = 0;
+		ret = tfa9873_write_gain(tfa, tfa->gain);
+		if (ret)
+			return ret;
 	}
 
 	ret = regmap_clear_bits(tfa->regmap, TFA9873_SYS_CTRL0, TFA9873_PWDN);
@@ -205,7 +293,14 @@ static int tfa9873_start(struct tfa9873 *tfa)
 	if (ret)
 		return ret;
 
-	return regmap_set_bits(tfa->regmap, TFA9873_SYS_CTRL0, TFA9873_AMPE);
+	ret = regmap_set_bits(tfa->regmap, TFA9873_SYS_CTRL0, TFA9873_AMPE);
+	if (ret)
+		return ret;
+
+	tfa->fault = false;
+	tfa->running = true;
+
+	return 0;
 }
 
 static int tfa9873_hw_params(struct snd_pcm_substream *substream,
@@ -241,6 +336,8 @@ static int tfa9873_mute_stream(struct snd_soc_dai *dai, int mute, int direction)
 {
 	struct tfa9873 *tfa = snd_soc_component_get_drvdata(dai->component);
 
+	guard(mutex)(&tfa->lock);
+
 	return mute ? tfa9873_stop(tfa) : tfa9873_start(tfa);
 }
 
@@ -263,11 +360,114 @@ static struct snd_soc_dai_driver tfa9873_dai = {
 	.ops = &tfa9873_dai_ops,
 };
 
+static int tfa9873_gain_get(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct tfa9873 *tfa = snd_soc_component_get_drvdata(snd_kcontrol_chip(kcontrol));
+
+	guard(mutex)(&tfa->lock);
+	ucontrol->value.integer.value[0] = tfa->gain;
+
+	return 0;
+}
+
+static int tfa9873_gain_put(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct tfa9873 *tfa = snd_soc_component_get_drvdata(snd_kcontrol_chip(kcontrol));
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+	long gain = ucontrol->value.integer.value[0];
+	int ret;
+
+	if (gain < 0 || gain > mc->max || (mc->platform_max && gain > mc->platform_max))
+		return -EINVAL;
+
+	guard(mutex)(&tfa->lock);
+	if (gain == tfa->gain)
+		return 0;
+	if (!tfa->protected) {
+		ret = tfa9873_write_gain(tfa, gain);
+		if (ret)
+			return ret;
+	}
+	tfa->gain = gain;
+
+	return 1;
+}
+
+static int tfa9873_protected_info(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.max = min(READ_ONCE(protected_gain), TFA9873_PROTECTED_MAX);
+
+	return 0;
+}
+
+static int tfa9873_protected_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct tfa9873 *tfa = snd_soc_component_get_drvdata(snd_kcontrol_chip(kcontrol));
+
+	guard(mutex)(&tfa->lock);
+	ucontrol->value.integer.value[0] = tfa->protected;
+
+	return 0;
+}
+
+static int tfa9873_protected_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct tfa9873 *tfa = snd_soc_component_get_drvdata(snd_kcontrol_chip(kcontrol));
+	long gain = ucontrol->value.integer.value[0];
+
+	if (gain < 0 || gain > TFA9873_PROTECTED_MAX)
+		return -EINVAL;
+
+	guard(mutex)(&tfa->lock);
+	if (gain) {
+		if (gain > READ_ONCE(protected_gain))
+			return -EPERM;
+		if (!tfa->running || tfa->fault)
+			return -EAGAIN;
+		mod_delayed_work(system_highpri_wq, &tfa->watchdog,
+				 msecs_to_jiffies(TFA9873_WATCHDOG_MS));
+	}
+
+	return tfa9873_protect(tfa, gain);
+}
+
+static int tfa9873_resistance_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct tfa9873 *tfa = snd_soc_component_get_drvdata(snd_kcontrol_chip(kcontrol));
+
+	ucontrol->value.integer.value[0] = tfa->resistance;
+
+	return 0;
+}
+
 static const DECLARE_TLV_DB_SCALE(tfa9873_gain_tlv, 600, 100, 0);
 
 static const struct snd_kcontrol_new tfa9873_controls[] = {
-	SOC_SINGLE_TLV("Speaker Playback Volume", TFA9873_GAIN,
-		       TFA9873_TDMSPKG_SHIFT, 15, 1, tfa9873_gain_tlv),
+	SOC_SINGLE_EXT_TLV("Speaker Playback Volume", TFA9873_GAIN,
+			   TFA9873_TDMSPKG_SHIFT, TFA9873_TDMSPKG_MAX, 1,
+			   tfa9873_gain_get, tfa9873_gain_put, tfa9873_gain_tlv),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Speaker Protected Playback Volume",
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
+			  SNDRV_CTL_ELEM_ACCESS_VOLATILE |
+			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+		.tlv.p = tfa9873_gain_tlv,
+		.info = tfa9873_protected_info,
+		.get = tfa9873_protected_get,
+		.put = tfa9873_protected_put,
+	},
+	/* mOhm at 25 degrees */
+	SOC_SINGLE_EXT("Speaker Resistance", SND_SOC_NOPM, 0, 9216, 0,
+		       tfa9873_resistance_get, NULL),
 };
 
 static const struct snd_soc_dapm_widget tfa9873_dapm_widgets[] = {
@@ -309,11 +509,35 @@ static irqreturn_t tfa9873_irq(int irq, void *data)
 				     val & TFA9873_IRQ_OCPR ? " overcurrent" : "",
 				     val & TFA9873_IRQ_UVDS ? " undervoltage" : "",
 				     status);
+
+		guard(mutex)(&tfa->lock);
+		tfa->fault = true;
+		tfa9873_protect(tfa, 0);
 	}
 
 	regmap_write(tfa->regmap, TFA9873_IRQ_ENABLE, TFA9873_IRQ_ALL);
 
 	return val ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/* Only read, the driver never writes the MTP */
+static int tfa9873_read_calibration(struct tfa9873 *tfa)
+{
+	unsigned int val;
+	int ret;
+
+	tfa->resistance = 7399;	/* what the vendor takes without a calibration */
+
+	ret = regmap_read(tfa->regmap, TFA9873_MTP_STATUS, &val);
+	if (ret || !(val & TFA9873_MTPEX))
+		return ret;
+	ret = regmap_read(tfa->regmap, TFA9873_MTP_R25C, &val);
+	if (ret)
+		return ret;
+	if (val >= 4096 && val <= 9216)
+		tfa->resistance = val;
+
+	return 0;
 }
 
 static int tfa9873_i2c_probe(struct i2c_client *i2c)
@@ -330,6 +554,13 @@ static int tfa9873_i2c_probe(struct i2c_client *i2c)
 	tfa->dev = dev;
 	tfa->audfs = 8;		/* 48 kHz */
 	i2c_set_clientdata(i2c, tfa);
+
+	ret = devm_mutex_init(dev, &tfa->lock);
+	if (ret)
+		return ret;
+	ret = devm_delayed_work_autocancel(dev, &tfa->watchdog, tfa9873_watchdog);
+	if (ret)
+		return ret;
 
 	tfa->regmap = devm_regmap_init_i2c(i2c, &tfa9873_regmap_config);
 	if (IS_ERR(tfa->regmap))
@@ -355,6 +586,10 @@ static int tfa9873_i2c_probe(struct i2c_client *i2c)
 	ret = tfa9873_init(tfa);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to configure the chip\n");
+
+	ret = tfa9873_read_calibration(tfa);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read the calibration\n");
 
 	if (i2c->irq) {
 		ret = devm_request_threaded_irq(dev, i2c->irq, NULL, tfa9873_irq,
