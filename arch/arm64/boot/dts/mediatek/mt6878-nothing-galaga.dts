@@ -1102,9 +1102,8 @@
 		pinctrl-0 = <&haptic_pins_default>;
 		enable-gpios = <&pio 38 GPIO_ACTIVE_HIGH>;
 		interrupt-parent = <&pio>;
-		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
-		richtek,boost-cfg3 = <0x0a>;
-		richtek,lra-f0 = <871>;
+		interrupts = <9 IRQ_TYPE_LEVEL_LOW>;
+		richtek,resonant-freq-hz = <210>;
 	};
 };
 
