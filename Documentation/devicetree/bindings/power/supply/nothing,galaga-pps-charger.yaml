@@ -48,6 +48,16 @@ properties:
       - const: vsys
       - const: vbus
 
+  panel:
+    description:
+      The panel of the phone. The phone may get warmer while it is off.
+
+  vbus-short-gpios:
+    maxItems: 1
+    description:
+      Connects VBUS to ground while it is active, for a USB port that gets hot
+      from a current between its contacts.
+
 required:
   - compatible
   - charge-pumps
@@ -61,6 +71,8 @@ additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/gpio/gpio.h>
+
     pps-charger {
       compatible = "nothing,galaga-pps-charger";
       charge-pumps = <&sc8541>, <&nu2115>, <&sgm41606s>;
@@ -69,4 +81,6 @@ examples:
       usb-source = <&mt6375_tcpc>;
       io-channels = <&mt6375_adc 3>, <&mt6375_adc 1>;
       io-channel-names = "vsys", "vbus";
+      panel = <&panel>;
+      vbus-short-gpios = <&pio 152 GPIO_ACTIVE_HIGH>;
     };
