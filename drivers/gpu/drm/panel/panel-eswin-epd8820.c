@@ -28,6 +28,7 @@
 #define EPD8820_MIN_IDLE_BRIGHTNESS 1397
 
 #define EPD8820_RATE		0x86
+#define EPD8820_POWER_MODE	0x90
 #define EPD8820_PPS		0xa3
 
 struct epd8820 {
@@ -39,23 +40,25 @@ struct epd8820 {
 	struct gpio_desc *vddi_gpio;
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *vci_gpio;
-	struct mutex lock;	/* protects enabled against updates while it runs */
+	struct mutex lock;	/* protects the state against updates while it runs */
 	bool enabled;
 	bool powered;
+	bool low_power;
 };
 
 struct epd8820_mode {
 	struct drm_display_mode mode;
 	u8 rate;
+	bool low_power;
 };
 
-#define EPD8820_MODE(vss, vse, vt, rate_code) {				\
+#define EPD8820_MODE(clk, hss, hse, ht, vss, vse, vt, rate_code, lp) {	\
 	.mode = {							\
-		.clock = 367718,					\
+		.clock = (clk),						\
 		.hdisplay = 1080,					\
-		.hsync_start = 1188,					\
-		.hsync_end = 1192,					\
-		.htotal = 1216,						\
+		.hsync_start = (hss),					\
+		.hsync_end = (hse),					\
+		.htotal = (ht),						\
 		.vdisplay = 2392,					\
 		.vsync_start = (vss),					\
 		.vsync_end = (vse),					\
@@ -65,15 +68,20 @@ struct epd8820_mode {
 		.type = DRM_MODE_TYPE_DRIVER,				\
 	},								\
 	.rate = (rate_code),						\
+	.low_power = (lp),						\
 }
 
-/* 120, 90 and 60 Hz, the first mode is the preferred one */
+/*
+ * 120, 90 and 60 Hz, the first mode is the preferred one. The 30 Hz mode is
+ * the one for an always-on display: 60 nits at most.
+ */
 #define EPD8820_60HZ		2
 
 static const struct epd8820_mode epd8820_modes[] = {
-	EPD8820_MODE(2464, 2465, 2520, 0x10),
-	EPD8820_MODE(3304, 3305, 3360, 0x11),
-	EPD8820_MODE(4984, 4985, 5040, 0x12),
+	EPD8820_MODE(367718, 1188, 1192, 1216, 2464, 2465, 2520, 0x10, false),
+	EPD8820_MODE(367718, 1188, 1192, 1216, 3304, 3305, 3360, 0x11, false),
+	EPD8820_MODE(367718, 1188, 1192, 1216, 4984, 4985, 5040, 0x12, false),
+	EPD8820_MODE(221054, 2700, 2704, 2924, 2464, 2465, 2520, 0x10, true),
 };
 
 static inline struct epd8820 *to_epd8820(struct drm_panel *panel)
@@ -115,6 +123,7 @@ static void epd8820_power_off(struct epd8820 *ctx)
 	usleep_range(1000, 2000);
 	gpiod_set_value_cansleep(ctx->vddi_gpio, 0);
 	ctx->powered = false;
+	ctx->low_power = false;
 }
 
 static void epd8820_power_on(struct epd8820 *ctx,
@@ -137,6 +146,38 @@ static void epd8820_power_on(struct epd8820 *ctx,
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	usleep_range(6000, 7000);
 	ctx->powered = true;
+}
+
+/* The low power mode has a brightness of its own: 5, 30 and 60 nits */
+static void epd8820_write_brightness(struct epd8820 *ctx,
+				     struct mipi_dsi_multi_context *dsi_ctx)
+{
+	static const u16 low_power_brightness[] = { 0x003, 0xb2e, 0xfff };
+	u16 level = backlight_get_brightness(ctx->panel.backlight);
+
+	if (ctx->low_power) {
+		if (level)
+			level = low_power_brightness[(level >= 280) + (level >= 780)];
+		mipi_dsi_dcs_write_var_seq_multi(dsi_ctx,
+						 MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+						 0x00, 0x00, level >> 8, level & 0xff);
+	} else {
+		mipi_dsi_dcs_write_var_seq_multi(dsi_ctx,
+						 MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+						 level >> 8, level & 0xff);
+	}
+}
+
+static void epd8820_set_low_power(struct epd8820 *ctx,
+				  struct mipi_dsi_multi_context *dsi_ctx, bool on)
+{
+	if (on == ctx->low_power)
+		return;
+
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, EPD8820_POWER_MODE,
+					 on ? 0x41 : 0x40);
+	if (!dsi_ctx->accum_err)
+		ctx->low_power = on;
 }
 
 static void epd8820_write_pps(struct epd8820 *ctx,
@@ -214,7 +255,8 @@ static int epd8820_prepare(struct drm_panel *panel)
 {
 	struct epd8820 *ctx = to_epd8820(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	u8 rate = epd8820_current_mode(ctx)->rate;
+	const struct epd8820_mode *mode = epd8820_current_mode(ctx);
+	u8 rate = mode->rate;
 	bool lit = ctx->powered;
 
 	if (lit) {
@@ -222,7 +264,7 @@ static int epd8820_prepare(struct drm_panel *panel)
 		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, EPD8820_RATE, rate);
 	} else {
 		epd8820_power_on(ctx, &dsi_ctx);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x40);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, EPD8820_POWER_MODE, 0x40);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x03, 0x11);
 		epd8820_write_pps(ctx, &dsi_ctx);
 		mipi_dsi_dcs_set_column_address_multi(&dsi_ctx, 0, 1080 - 1);
@@ -244,6 +286,7 @@ static int epd8820_prepare(struct drm_panel *panel)
 
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
+	epd8820_set_low_power(ctx, &dsi_ctx, mode->low_power);
 
 	/* Rather keep the bootloader's setup than have no picture at all */
 	if (dsi_ctx.accum_err && !lit)
@@ -319,13 +362,20 @@ static int epd8820_set_mode(struct drm_panel *panel,
 {
 	struct epd8820 *ctx = to_epd8820(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	u8 rate = epd8820_find_mode(mode)->rate;
+	const struct epd8820_mode *new = epd8820_find_mode(mode);
+	bool low_power;
 
 	guard(mutex)(&ctx->lock);
 	if (!ctx->enabled)
 		return -EINVAL;
 
-	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, EPD8820_RATE, rate);
+	low_power = ctx->low_power;
+	epd8820_set_low_power(ctx, &dsi_ctx, new->low_power);
+	if (low_power != new->low_power)
+		epd8820_write_brightness(ctx, &dsi_ctx);
+	if (!new->low_power)
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, EPD8820_RATE,
+						 new->rate);
 
 	return dsi_ctx.accum_err;
 }
@@ -372,13 +422,13 @@ static const struct drm_panel_funcs epd8820_panel_funcs = {
 static int epd8820_bl_update_status(struct backlight_device *bl)
 {
 	struct epd8820 *ctx = bl_get_data(bl);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
 	guard(mutex)(&ctx->lock);
-	if (!ctx->enabled)
-		return 0;
+	if (ctx->enabled)
+		epd8820_write_brightness(ctx, &dsi_ctx);
 
-	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
-							 backlight_get_brightness(bl));
+	return dsi_ctx.accum_err;
 }
 
 static const struct backlight_ops epd8820_bl_ops = {

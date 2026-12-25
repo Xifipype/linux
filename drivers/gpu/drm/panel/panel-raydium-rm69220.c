@@ -42,6 +42,7 @@
 struct rm69220_mode {
 	struct drm_display_mode mode;
 	u8 rate;
+	bool low_power;
 };
 
 struct rm69220_variant {
@@ -55,6 +56,7 @@ struct rm69220_variant {
 	unsigned int display_off_ms;
 	unsigned int sleep_in_ms;
 	unsigned int standby_ms;
+	u16 low_power_brightness[3];
 	bool check;
 };
 
@@ -68,9 +70,10 @@ struct rm69220 {
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *vci_gpio;
 	const struct rm69220_variant *variant;
-	struct mutex lock;	/* protects enabled against updates while it runs */
+	struct mutex lock;	/* protects the state against updates while it runs */
 	bool enabled;
 	bool powered;
+	bool low_power;
 };
 
 static inline struct rm69220 *to_rm69220(struct drm_panel *panel)
@@ -150,7 +153,7 @@ static const u8 rm69220_pps[][2] = {
 	{ 0x93, 0x00 }, { 0x94, 0x00 }, { 0x95, 0x00 }, { 0x96, 0x00 },
 };
 
-#define RM69220_MODE(clk, hss, hse, ht, vss, vse, vt, rate_code) {	\
+#define RM69220_MODE(clk, hss, hse, ht, vss, vse, vt, rate_code, lp) {	\
 	.mode = {							\
 		.clock = (clk),						\
 		.hdisplay = 1080,					\
@@ -166,19 +169,25 @@ static const u8 rm69220_pps[][2] = {
 		.type = DRM_MODE_TYPE_DRIVER,				\
 	},								\
 	.rate = (rate_code),						\
+	.low_power = (lp),						\
 }
 
-/* 120, 90 and 60 Hz, the first mode is the preferred one */
+/*
+ * 120, 90 and 60 Hz, the first mode is the preferred one. The 30 Hz mode is
+ * the one for an always-on display: few colours, 60 nits at most.
+ */
 static const struct rm69220_mode rm69220_boe_modes[] = {
-	RM69220_MODE(345340, 1102, 1106, 1142, 2464, 2468, 2520, 0x00),
-	RM69220_MODE(342874, 1102, 1106, 1142, 3280, 3284, 3336, 0x05),
-	RM69220_MODE(342874, 1102, 1106, 1142, 4948, 4952, 5004, 0x06),
+	RM69220_MODE(345340, 1102, 1106, 1142, 2464, 2468, 2520, 0x00, false),
+	RM69220_MODE(342874, 1102, 1106, 1142, 3280, 3284, 3336, 0x05, false),
+	RM69220_MODE(342874, 1102, 1106, 1142, 4948, 4952, 5004, 0x06, false),
+	RM69220_MODE(197467, 2572, 2576, 2612, 2464, 2468, 2520, 0x00, true),
 };
 
 static const struct rm69220_mode rm69220_vxn_modes[] = {
-	RM69220_MODE(367718, 1188, 1192, 1216, 2500, 2504, 2520, 0x05),
-	RM69220_MODE(367718, 1188, 1192, 1216, 3340, 3344, 3360, 0x06),
-	RM69220_MODE(367718, 1188, 1192, 1216, 5020, 5024, 5040, 0x07),
+	RM69220_MODE(367718, 1188, 1192, 1216, 2500, 2504, 2520, 0x05, false),
+	RM69220_MODE(367718, 1188, 1192, 1216, 3340, 3344, 3360, 0x06, false),
+	RM69220_MODE(367718, 1188, 1192, 1216, 5020, 5024, 5040, 0x07, false),
+	RM69220_MODE(221356, 2900, 2904, 2928, 2500, 2504, 2520, 0x05, true),
 };
 
 static const struct rm69220_variant rm69220_boe_variant = {
@@ -191,6 +200,7 @@ static const struct rm69220_variant rm69220_boe_variant = {
 	.hs_rate = 885000000,
 	.display_off_ms = 16,
 	.standby_ms = 100,
+	.low_power_brightness = { 0x003, 0xb2e, 0xfff },
 	.check = true,
 };
 
@@ -204,6 +214,7 @@ static const struct rm69220_variant rm69220_vxn_variant = {
 	.hs_rate = 1038000000,
 	.display_off_ms = 120,
 	.sleep_in_ms = 16,
+	.low_power_brightness = { 0x155, 0x7ff, 0xffe },
 };
 
 static void rm69220_write_table(struct mipi_dsi_multi_context *dsi_ctx,
@@ -259,6 +270,7 @@ static void rm69220_power_off(struct rm69220 *ctx)
 	usleep_range(1000, 2000);
 	gpiod_set_value_cansleep(ctx->vddi_gpio, 0);
 	ctx->powered = false;
+	ctx->low_power = false;
 }
 
 static void rm69220_power_on(struct rm69220 *ctx,
@@ -283,12 +295,52 @@ static void rm69220_power_on(struct rm69220 *ctx,
 	ctx->powered = true;
 }
 
+/* The low power mode has a scale of its own: 5, 30 and 60 nits */
+static u16 rm69220_brightness(struct rm69220 *ctx)
+{
+	u16 level = backlight_get_brightness(ctx->panel.backlight);
+
+	if (!ctx->low_power || !level)
+		return level;
+
+	return ctx->variant->low_power_brightness[(level >= 280) + (level >= 780)];
+}
+
+static void rm69220_write_brightness(struct mipi_dsi_multi_context *dsi_ctx,
+				     u16 level)
+{
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					 level >> 8, level & 0xff);
+}
+
+/*
+ * The brightest level of the low power mode is far too bright for the normal
+ * mode: only set it once the panel is in the low power mode, and turn the
+ * panel dark before it leaves it.
+ */
+static void rm69220_set_low_power(struct rm69220 *ctx,
+				  struct mipi_dsi_multi_context *dsi_ctx, bool on)
+{
+	if (on == ctx->low_power)
+		return;
+
+	if (on) {
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, MIPI_DCS_ENTER_IDLE_MODE);
+	} else {
+		rm69220_write_brightness(dsi_ctx, 0);
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, MIPI_DCS_EXIT_IDLE_MODE);
+	}
+	if (!dsi_ctx->accum_err)
+		ctx->low_power = on;
+}
+
 static int rm69220_prepare(struct drm_panel *panel)
 {
 	struct rm69220 *ctx = to_rm69220(panel);
 	const struct rm69220_variant *variant = ctx->variant;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	u8 rate = rm69220_current_mode(ctx)->rate;
+	const struct rm69220_mode *mode = rm69220_current_mode(ctx);
+	u8 rate = mode->rate;
 	bool lit = ctx->powered;
 
 	if (lit) {
@@ -309,6 +361,7 @@ static int rm69220_prepare(struct drm_panel *panel)
 	/* BCTRL + Display Dimming */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
 	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
+	rm69220_set_low_power(ctx, &dsi_ctx, mode->low_power);
 
 	/* Rather keep the bootloader's setup than have no picture at all */
 	if (dsi_ctx.accum_err && !lit)
@@ -394,14 +447,21 @@ static int rm69220_set_mode(struct drm_panel *panel,
 {
 	struct rm69220 *ctx = to_rm69220(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	u8 rate = rm69220_find_mode(ctx, mode)->rate;
+	const struct rm69220_mode *new = rm69220_find_mode(ctx, mode);
+	bool low_power;
 
 	guard(mutex)(&ctx->lock);
 	if (!ctx->enabled)
 		return -EINVAL;
 
+	low_power = ctx->low_power;
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
-	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, RM69220_RATE, rate);
+	rm69220_set_low_power(ctx, &dsi_ctx, new->low_power);
+	if (low_power != new->low_power)
+		rm69220_write_brightness(&dsi_ctx, rm69220_brightness(ctx));
+	if (!new->low_power)
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, RM69220_RATE,
+						 new->rate);
 
 	return dsi_ctx.accum_err;
 }
@@ -423,7 +483,7 @@ static int rm69220_check(struct drm_panel *panel)
 	int ret;
 
 	guard(mutex)(&ctx->lock);
-	if (!ctx->enabled || !ctx->variant->check)
+	if (!ctx->enabled || ctx->low_power || !ctx->variant->check)
 		return 1;
 
 	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &val);
@@ -460,7 +520,7 @@ static int rm69220_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
-							 backlight_get_brightness(bl));
+							 rm69220_brightness(ctx));
 }
 
 static const struct backlight_ops rm69220_bl_ops = {
