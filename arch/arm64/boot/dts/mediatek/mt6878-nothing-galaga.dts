@@ -599,6 +599,24 @@
 };
 
 &pio {
+	pinctrl-names = "default";
+	pinctrl-0 = <&fp_pins_off>;
+
+	/*
+	 * The fingerprint sensor is not powered: hold it in reset and do not
+	 * feed it through its SPI lines. SPI1 itself belongs to the TEE.
+	 */
+	fp_pins_off: fp-off-pins {
+		pins-rst-spi {
+			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>,
+				 <PINMUX_GPIO60__FUNC_GPIO60>,
+				 <PINMUX_GPIO61__FUNC_GPIO61>,
+				 <PINMUX_GPIO62__FUNC_GPIO62>,
+				 <PINMUX_GPIO63__FUNC_GPIO63>;
+			output-low;
+		};
+	};
+
 	/* MT6631 D-die <-> A-die interface (GPIO172..180) */
 	conn_pins_default: conn-default-pins {
 		pins-conn {
@@ -1015,6 +1033,17 @@
 				regulator-min-microvolt = <3300000>;
 				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
+			};
+
+			/*
+			 * Fingerprint sensor. No consumer on purpose: only the
+			 * TEE talks to the sensor, so let the regulator core
+			 * switch it off.
+			 */
+			vfp {
+				regulator-name = "mt6369_vfp";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
 			};
 		};
 	};
