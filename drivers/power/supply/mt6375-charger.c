@@ -137,6 +137,9 @@ static const struct reg_field mt6375_chg_fields[F_MAX] = {
 /* Hysteresis to resume charging, in tenths of a degree Celsius */
 #define MT6375_TEMP_HYST	30
 
+/* A charge limit is this many percent wide at least */
+#define MT6375_HELD_HYST	5
+
 /*
  * After the charger has reported a full battery, short top-off bursts (e.g.
  * after a load peak above the input current limit) keep reporting full.
@@ -189,6 +192,7 @@ struct mt6375_chg_data {
 	int temp_max;
 	enum mt6375_chg_temp_zone zone;
 	bool hiz;	/* another charger uses the input */
+	bool held;	/* charged up to the limit that the user has set */
 	struct mt6375_chg_limits limits[MT6375_ZONE_MAX];
 };
 
@@ -237,6 +241,11 @@ static int mt6375_chg_get_status(struct mt6375_chg_data *ddata, int *status)
 	if (ret)
 		return ret;
 
+	if (!chg_en && stat != MT6375_CHG_STAT_OTG) {
+		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
 	switch (stat) {
 	case MT6375_CHG_STAT_OTG:
 		*status = POWER_SUPPLY_STATUS_DISCHARGING;
@@ -247,10 +256,6 @@ static int mt6375_chg_get_status(struct mt6375_chg_data *ddata, int *status)
 	case MT6375_CHG_STAT_FAST:
 	case MT6375_CHG_STAT_EOC:
 	case MT6375_CHG_STAT_BKGND:
-		if (!chg_en) {
-			*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
-			break;
-		}
 		if (ddata->full && !ddata->topoff_start)
 			ddata->topoff_start = jiffies ?: 1;
 		if (ddata->full &&
@@ -447,41 +452,22 @@ static int mt6375_chg_get_property(struct power_supply *psy,
 }
 
 /*
- * The charge current/voltage written by userspace are the limits for the
- * normal temperature zone; outside of it the reduced zone limits stay in force
- * until the battery is back in the normal zone.
+ * Program what the temperature of the battery, the charge limit and
+ * another charger on the same input leave. Call with temp_lock held.
  */
-static int mt6375_chg_set_normal_limit(struct mt6375_chg_data *ddata,
-				       enum power_supply_property psp, int val)
+static int mt6375_chg_apply(struct mt6375_chg_data *ddata)
 {
-	struct mt6375_chg_limits *normal = &ddata->limits[MT6375_ZONE_NORMAL];
-	bool is_ichg = psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT;
+	const struct mt6375_chg_limits *lim = &ddata->limits[ddata->zone];
 	int ret;
 
-	guard(mutex)(&ddata->temp_lock);
-
-	if (ddata->zone == MT6375_ZONE_NORMAL) {
-		ret = mt6375_chg_set_value(ddata, is_ichg ? F_ICHG : F_CV, val);
-		if (ret)
-			return ret;
+	if (!lim->ichg_ua || ddata->held || ddata->hiz) {
+		ret = mt6375_chg_field_set(ddata, F_CHG_EN, 0);
+		return ret ?: mt6375_chg_field_set(ddata, F_HZ, ddata->hiz);
 	}
 
-	if (is_ichg)
-		normal->ichg_ua = val;
-	else
-		normal->cv_uv = val;
-	return 0;
-}
-
-static int mt6375_chg_apply_zone(struct mt6375_chg_data *ddata,
-				 enum mt6375_chg_temp_zone zone)
-{
-	const struct mt6375_chg_limits *lim = &ddata->limits[zone];
-	int ret;
-
-	if (!lim->ichg_ua || ddata->hiz)
-		return mt6375_chg_field_set(ddata, F_CHG_EN, 0);
-
+	ret = mt6375_chg_field_set(ddata, F_HZ, 0);
+	if (ret)
+		return ret;
 	ret = mt6375_chg_set_value(ddata, F_ICHG, lim->ichg_ua);
 	if (ret)
 		return ret;
@@ -492,23 +478,34 @@ static int mt6375_chg_apply_zone(struct mt6375_chg_data *ddata,
 }
 
 /*
+ * The charge current/voltage written by userspace are the limits for the
+ * normal temperature zone; outside of it the reduced zone limits stay in force
+ * until the battery is back in the normal zone.
+ */
+static int mt6375_chg_set_normal_limit(struct mt6375_chg_data *ddata,
+				       enum power_supply_property psp, int val)
+{
+	struct mt6375_chg_limits *normal = &ddata->limits[MT6375_ZONE_NORMAL];
+
+	guard(mutex)(&ddata->temp_lock);
+
+	if (psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT)
+		normal->ichg_ua = val;
+	else
+		normal->cv_uv = val;
+	return mt6375_chg_apply(ddata);
+}
+
+/*
  * Drivers of another charger on the same input, such as a charge pump, take the
  * charger offline: it stops charging and does not draw any current from VBUS.
  */
 static int mt6375_chg_set_online(struct mt6375_chg_data *ddata, bool online)
 {
-	int ret;
-
 	guard(mutex)(&ddata->temp_lock);
 
 	ddata->hiz = !online;
-	if (online) {
-		ret = mt6375_chg_field_set(ddata, F_HZ, 0);
-		return ret ?: mt6375_chg_apply_zone(ddata, ddata->zone);
-	}
-
-	ret = mt6375_chg_field_set(ddata, F_CHG_EN, 0);
-	return ret ?: mt6375_chg_field_set(ddata, F_HZ, 1);
+	return mt6375_chg_apply(ddata);
 }
 
 static int mt6375_chg_set_property(struct power_supply *psy,
@@ -906,6 +903,30 @@ static const char * const mt6375_chg_zone_names[] = {
 };
 
 /*
+ * The user can have the battery charged up to a limit only, to make it last
+ * longer. The system runs from the input then, until the charge has dropped to
+ * the start threshold.
+ */
+static bool mt6375_chg_is_held(struct mt6375_chg_data *ddata)
+{
+	union power_supply_propval soc, start, end;
+
+	if (power_supply_get_property(ddata->bat_psy, POWER_SUPPLY_PROP_CAPACITY, &soc) ||
+	    power_supply_get_property(ddata->bat_psy,
+				      POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD, &start) ||
+	    power_supply_get_property(ddata->bat_psy,
+				      POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD, &end))
+		return ddata->held;
+
+	if (end.intval >= 100)
+		return false;
+	if (soc.intval >= end.intval)
+		return true;
+	return ddata->held &&
+	       soc.intval >= min(start.intval, end.intval - MT6375_HELD_HYST);
+}
+
+/*
  * While an input supply is present, follow the battery temperature read by
  * the battery gauge through the temperature zones and program the charger
  * with the limits of the current zone. The input supply keeps powering the
@@ -916,11 +937,14 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 	struct mt6375_chg_data *ddata =
 		container_of(work, struct mt6375_chg_data, temp_work.work);
 	union power_supply_propval temp = {};
-	enum mt6375_chg_temp_zone zone;
+	enum mt6375_chg_temp_zone zone, old_zone;
+	bool held = false, old_held;
 	int ret, online = 0;
 
 	mutex_lock(&ddata->temp_lock);
-	zone = ddata->zone;
+	old_zone = ddata->zone;
+	old_held = ddata->held;
+	zone = old_zone;
 
 	ret = mt6375_chg_get_online(ddata, &online);
 	if (ret || !online) {
@@ -930,8 +954,10 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 
 	if (!ddata->bat_psy)
 		ddata->bat_psy = power_supply_get_by_name(mt6375_chg_supplied_to[0]);
+	if (ddata->bat_psy)
+		held = mt6375_chg_is_held(ddata);
 	/* Without a temperature (yet) stay in the current zone */
-	if (ddata->bat_psy &&
+	if (ddata->bat_psy && ddata->temp_zones &&
 	    !power_supply_get_property(ddata->bat_psy, POWER_SUPPLY_PROP_TEMP,
 				       &temp))
 		zone = mt6375_chg_next_zone(ddata, temp.intval);
@@ -939,21 +965,17 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 	schedule_delayed_work(&ddata->temp_work,
 			      msecs_to_jiffies(MT6375_TEMP_POLL_MS));
 apply:
-	if (zone == ddata->zone) {
-		mutex_unlock(&ddata->temp_lock);
-		return;
-	}
-
-	ret = mt6375_chg_apply_zone(ddata, zone);
-	if (ret) {
-		mutex_unlock(&ddata->temp_lock);
-		dev_err(ddata->dev, "Failed to program charge limits: %d\n", ret);
-		return;
-	}
+	/* Also without a change, in case it failed the last time */
 	ddata->zone = zone;
+	ddata->held = held;
+	ret = mt6375_chg_apply(ddata);
 	mutex_unlock(&ddata->temp_lock);
+	if (ret)
+		dev_err(ddata->dev, "Failed to program charge limits: %d\n", ret);
+	if (zone == old_zone && held == old_held)
+		return;
 
-	if (online)
+	if (online && zone != old_zone)
 		dev_info(ddata->dev, "Battery at %d.%d degC: %s\n",
 			 temp.intval / 10, abs(temp.intval % 10),
 			 mt6375_chg_zone_names[zone]);
@@ -973,8 +995,7 @@ static irqreturn_t mt6375_chg_irq_handler(int irq, void *data)
 {
 	struct mt6375_chg_data *ddata = data;
 
-	if (ddata->temp_zones)
-		mod_delayed_work(system_wq, &ddata->temp_work, 0);
+	mod_delayed_work(system_wq, &ddata->temp_work, 0);
 	power_supply_changed(ddata->psy);
 	return IRQ_HANDLED;
 }
@@ -1064,8 +1085,7 @@ static int mt6375_chg_probe(struct platform_device *pdev)
 	ret = mt6375_chg_field_set(ddata, F_CHG_EN, 1);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to enable charging\n");
-	if (ddata->temp_zones)
-		schedule_delayed_work(&ddata->temp_work, 0);
+	schedule_delayed_work(&ddata->temp_work, 0);
 
 	platform_set_drvdata(pdev, ddata);
 
