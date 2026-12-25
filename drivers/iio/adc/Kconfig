@@ -1225,6 +1225,17 @@ config MEDIATEK_MT6577_AUXADC
 	  This driver can also be built as a module. If so, the module will be
 	  called mt6577_auxadc.
 
+config MEDIATEK_MT6878_TIA
+	tristate "MediaTek MT6878 thermistor readings"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  Say yes here to read the resistance of the thermistors that the MT6685
+	  PMIC measures in phones with the MediaTek MT6878 SoC.
+
+	  This driver can also be built as a module. If so, the module will be
+	  called "mt6878-tia".
+
 config MEN_Z188_ADC
 	tristate "MEN 16z188 ADC IP Core support"
 	depends on MCB
