@@ -11,6 +11,7 @@
 #include <dt-bindings/iio/adc/mediatek,mt6375_adc.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/mfd/mt6375.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
@@ -1200,10 +1201,24 @@
 		reset-gpios = <&pio 195 GPIO_ACTIVE_HIGH>;
 	};
 
-	flash: led-controller@63 {
-		compatible = "mediatek,sgm37864", "mediatek,ocp81375";
+	led-controller@63 {
+		/* SGM37864 or OCP81375, told apart by the chip id */
+		compatible = "sgmicro,sgm37864";
 		reg = <0x63>;
-		hwen-gpios = <&pio 39 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&pio 39 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@0 {
+			reg = <0>;
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			/* a gentle torch, the stock camera HAL goes up to 351 mA */
+			led-max-microamp = <50700>;
+			/* highest current of the stock camera HAL */
+			flash-max-microamp = <1138000>;
+			flash-max-timeout-us = <280000>;
+		};
 	};
 };
 
