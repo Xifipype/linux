@@ -26,13 +26,15 @@
 struct mt6369_priv {
 	struct device *dev;
 	struct regmap *regmap;
-	int hp_cal;		/* HP DC-offset trim from the PMIC efuse */
 	bool ul_active;		/* capture (uplink) stream powered */
 	bool spk_on;		/* lineout analog output stage powered */
 	bool rcv_on;		/* receiver analog output stage powered */
+	bool hp_on;		/* headphone analog output stage powered */
 	bool mic_muted;		/* "Mic Capture Switch" off */
+	bool mic_headset;	/* "Mic Source" is the headset */
 	unsigned int lineout_gain;	/* LOL analog gain (ANA_CON129), 0..0x12 */
 	unsigned int rcv_gain;	/* receiver analog gain (ANA_CON133), 0..0x12 */
+	unsigned int hp_gain;	/* headphone analog gain (ANA_CON131/132), 0..0x12 */
 };
 
 /*
@@ -145,6 +147,8 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		/* The headphone output restores it when it goes off. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
 		/* Receiver bias. */
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0x10, 0x10);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON21, 0x70, 0x20);
@@ -187,20 +191,11 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
-/*
- * Loudspeaker analog output: DACL/DACR -> headphone (HP) output stage in
- * "LoudSPK" mode (HP main path routed through the lineout driver), which on
- * this board feeds the external aw87xxx boost amplifiers. Ported from the
- * stock mt6369 HP/HPSPK enable sequence (charge-pump NCP, cap-less LDOs, HP
- * aux/main output ramps, then the LO sub-stage) with a fixed conservative
- * -10 dB analog gain; the full headphone volume/impedance/trim machinery is
- * omitted since the output only drives an external amplifier.
- */
-#define MT6369_DL_GAIN_N_10DB	18
+#define MT6369_DL_GAIN_N_10DB	0x12
 #define MT6369_DL_GAIN_MUTE	0x1f
 
 /* Pull HPL/HPR down to AVSS28_AUD, stepped, to avoid a turn-on pop. */
-static void __maybe_unused mt6369_hp_pull_down(struct regmap *regmap, bool enable)
+static void mt6369_hp_pull_down(struct regmap *regmap, bool enable)
 {
 	int i;
 
@@ -217,7 +212,7 @@ static void __maybe_unused mt6369_hp_pull_down(struct regmap *regmap, bool enabl
 }
 
 /* Ramp the HPL/HPR main output stage drive strength (CON3). */
-static void __maybe_unused mt6369_hp_main_output_ramp(struct regmap *regmap, bool up)
+static void mt6369_hp_main_output_ramp(struct regmap *regmap, bool up)
 {
 	int i, stage;
 
@@ -231,7 +226,7 @@ static void __maybe_unused mt6369_hp_main_output_ramp(struct regmap *regmap, boo
 }
 
 /* Ramp the HP aux feedback-loop gain (CON17 bits 4-7). */
-static void __maybe_unused mt6369_hp_aux_fbloop_ramp(struct regmap *regmap, bool up)
+static void mt6369_hp_aux_fbloop_ramp(struct regmap *regmap, bool up)
 {
 	int i, stage;
 
@@ -243,6 +238,134 @@ static void __maybe_unused mt6369_hp_aux_fbloop_ramp(struct regmap *regmap, bool
 	}
 }
 
+/* Change the gain of both headphone channels in steps of 1 dB. */
+static void mt6369_hp_gain_ramp(struct regmap *regmap, unsigned int from,
+				unsigned int to)
+{
+	while (from != to) {
+		from += from < to ? 1 : -1;
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON131, from);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON132, from);
+		usleep_range(100, 120);
+	}
+}
+
+/*
+ * Headphone analog output. The auxiliary output stage takes the output over
+ * while the main one is switched, and both are pulled to ground meanwhile, so
+ * that there is no pop. From mtk_hp_enable() and mtk_hp_disable().
+ */
+static int mt_hp_event(struct snd_soc_dapm_widget *w,
+		       struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	struct regmap *regmap = priv->regmap;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON131, MT6369_DL_GAIN_N_10DB);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON132, MT6369_DL_GAIN_N_10DB);
+		/* DC offset trim, not calibrated */
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON7, 0x10);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON6, 0x00);
+
+		mt6369_hp_pull_down(regmap, true);
+		/* Release the reset of the main CMFB. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON8, 0x40, 0x40);
+		mt6369_zcd_enable(priv, true, 5);
+		/* Muxes open, short-circuit protection off. */
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON1, 0x30);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON21, 0x7, 0x2);
+		mt6369_output_bias(regmap);
+		/* HPP/N stability enhancement. */
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON4, 0x33);
+
+		/* Aux output stage, its feedback loop and its CMFB. */
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0x0c);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0x3c);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON17, 0x0c);
+		/* Driver bias and core. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0xc0, 0xc0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0x30, 0x30);
+		/* Short the main to the aux output, change over the CMFB. */
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0xfc);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON17, 0x0e);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON17, 0x02);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON18, 0x00);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON19, 0x00);
+		/* Main output stage. */
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0xff);
+		mt6369_hp_main_output_ramp(regmap, true);
+		mt6369_hp_aux_fbloop_ramp(regmap, true);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0xcf);
+		mt6369_hp_gain_ramp(regmap, MT6369_DL_GAIN_N_10DB, priv->hp_gain);
+		/* Aux output stage off, separate the two. */
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0xc3);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0x03);
+		usleep_range(100, 120);
+
+		/* Decoder clock, both DACs, low-noise mode. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x1);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0xf, 0xf);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON16, 0x1, 0x1);
+		usleep_range(100, 120);
+		/* Connect HPL to DACL and HPR to DACR. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON1, 0x3, 0x2);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON1, 0xc, 0x8);
+		mt6369_hp_pull_down(regmap, false);
+		priv->hp_on = true;
+		break;
+
+	case SND_SOC_DAPM_PRE_PMD:
+		priv->hp_on = false;
+		mt6369_hp_pull_down(regmap, true);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON1, 0xf, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON16, 0x1, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0xf, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x0);
+
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0xc3);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0xcf);
+		mt6369_hp_gain_ramp(regmap, priv->hp_gain, MT6369_DL_GAIN_N_10DB);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON17, 0xf2);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON2, 0xff);
+		mt6369_hp_aux_fbloop_ramp(regmap, false);
+		mt6369_hp_main_output_ramp(regmap, false);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON2, 0x3, 0x0);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON17, 0x0e);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON17, 0x0c);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON2, 0xc0, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0x30, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0xc0, 0x0);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON17, 0x00);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON2, 0x30, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON2, 0x0c, 0x0);
+		mt6369_zcd_enable(priv, false, 5);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON131, MT6369_DL_GAIN_MUTE);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON132, MT6369_DL_GAIN_MUTE);
+		/* Back to the normal ESD resistance of AU_REFN. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON8, 0x40, 0x0);
+		mt6369_hp_pull_down(regmap, false);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON6, 0x00);
+		regmap_write(regmap, MT6369_AUDDEC_ANA_CON7, 0x00);
+		break;
+	}
+
+	return 0;
+}
+
+/*
+ * Loudspeaker analog output: DACL/DACR -> headphone (HP) output stage in
+ * "LoudSPK" mode (HP main path routed through the lineout driver), which on
+ * this board feeds the external aw87xxx boost amplifiers. Ported from the
+ * stock mt6369 HP/HPSPK enable sequence (charge-pump NCP, cap-less LDOs, HP
+ * aux/main output ramps, then the LO sub-stage) with a fixed conservative
+ * -10 dB analog gain; the full headphone volume/impedance/trim machinery is
+ * omitted since the output only drives an external amplifier.
+ */
 static void mt6369_spk_enable(struct mt6369_priv *priv)
 {
 	struct regmap *regmap = priv->regmap;
@@ -489,14 +612,51 @@ static int mt_clk_delay_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
-#define MT6369_PGA_INPUT_MASK		0xc0
-#define MT6369_PGA_L_ON			0x41	/* preamp on, input AIN0 */
-#define MT6369_PGA_R_ON			0xc1	/* preamp on, input AIN2 */
-
-/* The preamp input, or none while "Mic Capture Switch" is off */
-static unsigned int mt6369_pga_val(struct mt6369_priv *priv, unsigned int on)
+/* Bias of the headset microphone, which idles in low power mode. */
+static int mt_mic_bias_1_event(struct snd_soc_dapm_widget *w,
+			       struct snd_kcontrol *kcontrol, int event)
 {
-	return priv->mic_muted ? on & ~MT6369_PGA_INPUT_MASK : on;
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	regmap_write(priv->regmap, MT6369_AUDENC_ANA_CON20, 0x00);
+	regmap_update_bits(priv->regmap, MT6369_AUDENC_ANA_CON19, 0x4, 0x0);
+
+	return 0;
+}
+
+#define MT6369_PGA_ON			0x01
+#define MT6369_PGA_INPUT_AIN0		0x40
+#define MT6369_PGA_INPUT_AIN1		0x80
+#define MT6369_PGA_INPUT_AIN2		0xc0
+
+/*
+ * Select the inputs of the preamps, or none while "Mic Capture Switch" is off,
+ * and what the two channels of the MTKAIF get: the two microphones of the
+ * phone, or that of the headset on both.
+ */
+static void mt6369_mic_select(struct mt6369_priv *priv)
+{
+	unsigned int left = MT6369_PGA_ON, right = MT6369_PGA_ON;
+
+	if (priv->mic_headset)
+		right = 0;
+
+	if (priv->mic_muted) {
+		/* no input */
+	} else if (priv->mic_headset) {
+		left |= MT6369_PGA_INPUT_AIN1;
+	} else {
+		left |= MT6369_PGA_INPUT_AIN0;
+		right |= MT6369_PGA_INPUT_AIN2;
+	}
+
+	regmap_write(priv->regmap, MT6369_AUDENC_ANA_CON0, left);
+	regmap_write(priv->regmap, MT6369_AUDENC_ANA_CON2, right);
+	regmap_update_bits(priv->regmap, MT6369_AUDENC_ANA_CON3, 0x60,
+			   priv->mic_headset ? 0x0 : 0x40);
+	regmap_update_bits(priv->regmap, MT6369_AFE_MTKAIF_MUX_CFG0, 0xf,
+			   priv->mic_headset ? 0x0 : 0x4);
 }
 
 /*
@@ -535,13 +695,9 @@ static int mt_mic_event(struct snd_soc_dapm_widget *w,
 		 * mic preamp (PGA) and ADC, both channels. The gain in the ADC
 		 * registers is 24 dB, which the stock codec uses as well.
 		 */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON0,
-			     mt6369_pga_val(priv, MT6369_PGA_L_ON));
+		mt6369_mic_select(priv);
 		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x44);
-		usleep_range(1000, 1050);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON2,
-			     mt6369_pga_val(priv, MT6369_PGA_R_ON));
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x44);
+		regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON3, 0x7, 0x4);
 		usleep_range(1000, 1050);
 		mt6369_adc_enable(regmap, MT6369_AUDENC_ANA_CON1,
 				  MT6369_AUDENC_ANA_CON10);
@@ -728,6 +884,35 @@ static const struct snd_kcontrol_new mt6369_spk_switch =
 static const struct snd_kcontrol_new mt6369_rcv_switch =
 	SOC_DAPM_SINGLE_VIRT("Switch", 1);
 
+/* The receiver and the headphone outputs exclude each other */
+static const char *const mt6369_output_texts[] = { "Receiver", "Headphone" };
+static SOC_ENUM_SINGLE_VIRT_DECL(mt6369_output_enum, mt6369_output_texts);
+static const struct snd_kcontrol_new mt6369_output_mux =
+	SOC_DAPM_ENUM("Output Mux", mt6369_output_enum);
+
+static const char *const mt6369_mic_texts[] = { "Internal", "Headset" };
+static SOC_ENUM_SINGLE_VIRT_DECL(mt6369_mic_enum, mt6369_mic_texts);
+
+static int mt6369_put_mic_source(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_kcontrol_to_component(kcontrol);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	int ret;
+
+	priv->mic_headset = ucontrol->value.enumerated.item[0] == 1;
+	/* DAPM switches the bias */
+	ret = snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
+	if (ret > 0 && priv->ul_active)
+		mt6369_mic_select(priv);
+
+	return ret;
+}
+
+static const struct snd_kcontrol_new mt6369_mic_mux =
+	SOC_DAPM_ENUM_EXT("Mic Source", mt6369_mic_enum,
+			  snd_soc_dapm_get_enum_double, mt6369_put_mic_source);
+
 /* The order in which the vendor driver powers the supplies */
 enum {
 	MT6369_SEQ_DCXO,
@@ -805,16 +990,27 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 
 	SND_SOC_DAPM_DAC("DACL", NULL, SND_SOC_NOPM, 0, 0),
 
+	SND_SOC_DAPM_DEMUX("Output Mux", SND_SOC_NOPM, 0, 0,
+			   &mt6369_output_mux),
+
 	/*
 	 * Analog earpiece (receiver) output. Powered whenever the downlink DAC
-	 * runs: it brings up the shared output-stage bias/input the loudspeaker
-	 * LO path also depends on, so stock keeps the receiver active during
-	 * loudspeaker playback too (do NOT gate it off against the speaker).
+	 * runs, unless the headphones are selected: it brings up the shared
+	 * output-stage bias/input the loudspeaker LO path also depends on, so
+	 * stock keeps the receiver active during loudspeaker playback too (do
+	 * NOT gate it off against the speaker).
 	 */
 	SND_SOC_DAPM_OUT_DRV_E("RCV", SND_SOC_NOPM, 0, 0, NULL, 0, mt_rcv_event,
 			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_PRE_PMD),
 
 	SND_SOC_DAPM_OUTPUT("Receiver"),
+
+	/* Analog headphone output, both channels */
+	SND_SOC_DAPM_OUT_DRV_E("HP", SND_SOC_NOPM, 0, 0, NULL, 0, mt_hp_event,
+			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_PRE_PMD),
+
+	SND_SOC_DAPM_OUTPUT("HPL"),
+	SND_SOC_DAPM_OUTPUT("HPR"),
 
 	/*
 	 * Analog LINEOUT (LOL) output stage feeding the external aw87565 amps.
@@ -850,6 +1046,9 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_SUPPLY_S("MIC BIAS 0", MT6369_SEQ_MIC_BIAS,
 			      MT6369_AUDENC_ANA_CON17, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS 1", MT6369_SEQ_MIC_BIAS,
+			      MT6369_AUDENC_ANA_CON19, 0, 0,
+			      mt_mic_bias_1_event, SND_SOC_DAPM_PRE_PMU),
 	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_ADC", MT6369_SEQ_AUD_TOP,
 			      MT6369_AUDIO_TOP_CON0, 5, 1, NULL, 0),
 	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_ADDA6_ADC", MT6369_SEQ_AUD_TOP,
@@ -859,7 +1058,11 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 	SND_SOC_DAPM_ADC_E("Mic ADC", NULL, SND_SOC_NOPM, 0, 0, mt_mic_event,
 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
+	SND_SOC_DAPM_MUX("Mic Source", SND_SOC_NOPM, 0, 0, &mt6369_mic_mux),
+
 	SND_SOC_DAPM_INPUT("AIN0"),
+	SND_SOC_DAPM_INPUT("AIN1"),
+	SND_SOC_DAPM_INPUT("AIN2"),
 };
 
 static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
@@ -882,8 +1085,12 @@ static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 	{"DACL", NULL, "AFE_ON"},
 	{"DACL", NULL, "DL SRC"},
 	{"DACL", NULL, "DL Power"},
-	{"RCV", NULL, "DACL"},
+	{"Output Mux", NULL, "DACL"},
+	{"RCV", "Receiver", "Output Mux"},
 	{"Receiver", NULL, "RCV"},
+	{"HP", "Headphone", "Output Mux"},
+	{"HPL", NULL, "HP"},
+	{"HPR", NULL, "HP"},
 
 	{"Speaker Switch", "Switch", "DACL"},
 	{"Speaker", NULL, "Speaker Switch"},
@@ -894,7 +1101,10 @@ static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 	{"Receiver Amp", NULL, "Lineout Driver"},
 
 	/* capture: mic -> ADC -> MTKAIF TX -> AFE */
-	{"Mic ADC", NULL, "AIN0"},
+	{"Mic ADC", NULL, "Mic Source"},
+	{"Mic Source", "Internal", "AIN0"},
+	{"Mic Source", "Internal", "AIN2"},
+	{"Mic Source", "Headset", "AIN1"},
 	{"Mic ADC", NULL, "DCXO"},
 	{"Mic ADC", NULL, "AUDGLB"},
 	{"Mic ADC", NULL, "UL GPIO"},
@@ -909,19 +1119,23 @@ static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 	{"Mic ADC", NULL, "AUDIO_TOP_RST"},
 	{"Mic ADC", NULL, "AFE_ON"},
 	{"AIN0", NULL, "MIC BIAS 0"},
+	{"AIN1", NULL, "MIC BIAS 1"},
+	{"AIN2", NULL, "MIC BIAS 0"},
 	{"AIF_TX", NULL, "Mic ADC"},
 };
 
 /*
- * Analog output gains, one per external amplifier input:
+ * Analog output gains:
  *  - "Lineout Playback Volume": the LOL gain (ANA_CON129, ZCD_CON1), which
  *    feeds the loudspeaker aw87565.
  *  - "Receiver Playback Volume": the receiver gain (ANA_CON133), which feeds
  *    the earpiece aw87565. The LOL gain has no effect on the earpiece.
- * Both 5-bit fields encode ATTENUATION: the register value increases as the
+ *  - "Headphone Playback Volume": the gain of both headphone channels
+ *    (ANA_CON131/132).
+ * The 5-bit fields encode ATTENUATION: the register value increases as the
  * output gets quieter (0x00 = +8 dB, 0x09 = -1 dB, 0x12 = -10 dB, 0x1f = mute
  * on power-down). This polarity is the opposite of mt6359's lineout control;
- * both were confirmed on this device by an acoustic loopback. Values between
+ * the first two were confirmed on this device by an acoustic loopback. Values between
  * 0x13 and 0x1e attenuate no further than 0x12, so the controls stop at
  * -10 dB; quieter levels come from the AFE downlink digital gain.
  *
@@ -934,7 +1148,6 @@ static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 #define MT6369_OUT_GAIN_MAX		0x12	/* register 0..0x12 (-10..+8 dB) */
 static const DECLARE_TLV_DB_SCALE(out_gain_tlv, -1000, 100, 0);
 
-
 static unsigned int *mt6369_out_gain(struct mt6369_priv *priv,
 				     struct snd_kcontrol *kcontrol, bool *on)
 {
@@ -944,6 +1157,11 @@ static unsigned int *mt6369_out_gain(struct mt6369_priv *priv,
 	if (mc->reg == MT6369_AUDDEC_ANA_CON133) {
 		*on = priv->rcv_on;
 		return &priv->rcv_gain;
+	}
+
+	if (mc->reg == MT6369_AUDDEC_ANA_CON131) {
+		*on = priv->hp_on;
+		return &priv->hp_gain;
 	}
 
 	*on = priv->spk_on;
@@ -989,8 +1207,12 @@ static int mt6369_put_out_gain(struct snd_kcontrol *kcontrol,
 	 * Apply immediately only while the output stage is powered; otherwise
 	 * its power-up sequence picks the value up.
 	 */
-	if (on)
+	if (on) {
 		regmap_write(priv->regmap, mc->reg, reg);
+		/* One value for both headphone channels */
+		if (mc->reg == MT6369_AUDDEC_ANA_CON131)
+			regmap_write(priv->regmap, MT6369_AUDDEC_ANA_CON132, reg);
+	}
 
 	return 1;
 }
@@ -1020,12 +1242,8 @@ static int mt6369_put_mic_switch(struct snd_kcontrol *kcontrol,
 		return 0;
 
 	priv->mic_muted = muted;
-	if (priv->ul_active) {
-		regmap_write(priv->regmap, MT6369_AUDENC_ANA_CON0,
-			     mt6369_pga_val(priv, MT6369_PGA_L_ON));
-		regmap_write(priv->regmap, MT6369_AUDENC_ANA_CON2,
-			     mt6369_pga_val(priv, MT6369_PGA_R_ON));
-	}
+	if (priv->ul_active)
+		mt6369_mic_select(priv);
 
 	return 1;
 }
@@ -1036,6 +1254,10 @@ static const struct snd_kcontrol_new mt6369_snd_controls[] = {
 	SOC_SINGLE_EXT_TLV("Lineout Playback Volume", MT6369_AUDDEC_ANA_CON129, 0,
 			   MT6369_OUT_GAIN_MAX, 0, mt6369_get_out_gain,
 			   mt6369_put_out_gain, out_gain_tlv),
+	SOC_SINGLE_EXT_TLV("Headphone Playback Volume",
+			   MT6369_AUDDEC_ANA_CON131, 0, MT6369_OUT_GAIN_MAX, 0,
+			   mt6369_get_out_gain, mt6369_put_out_gain,
+			   out_gain_tlv),
 	SOC_SINGLE_EXT_TLV("Receiver Playback Volume", MT6369_AUDDEC_ANA_CON133, 0,
 			   MT6369_OUT_GAIN_MAX, 0, mt6369_get_out_gain,
 			   mt6369_put_out_gain, out_gain_tlv),
@@ -1135,6 +1357,7 @@ static int mt6369_platform_driver_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	priv->lineout_gain = 0x09;	/* -1 dB, stock speaker default */
 	priv->rcv_gain = MT6369_RCV_GAIN;	/* -10 dB, stock receiver default */
+	priv->hp_gain = MT6369_DL_GAIN_N_10DB;
 	priv->regmap = dev_get_regmap(dev->parent, NULL);
 	if (!priv->regmap)
 		return dev_err_probe(dev, -ENODEV, "failed to get parent regmap\n");

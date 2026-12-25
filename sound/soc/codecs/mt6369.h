@@ -55,6 +55,7 @@
 #define MT6369_AFE_ADDA_MTKAIF_CFG0		0x23bc
 #define MT6369_AFE_ADDA_MTKAIF_CFG1		0x23bd
 #define MT6369_AFE_AUD_PAD_TOP		0x23d3
+#define MT6369_AFE_MTKAIF_MUX_CFG0	0x23de
 
 /* Clock gates of the audio block */
 #define MT6369_AUD_TOP_CKPDN_CON0		0x230c
@@ -147,9 +148,6 @@
 
 /* VAUD28 audio analog supply LDO (bit 0 = enable). */
 #define MT6369_LDO_VAUD28_CON0		0x1c31
-
-/* HP DC-offset trim calibration value lives in the PMIC efuse. */
-#define MT6369_HP_EFUSE_OFFSET		0x9e
 
 /* MTKAIF RX calibration helpers, called by the machine driver at card init. */
 struct snd_soc_component;
