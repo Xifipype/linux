@@ -101,6 +101,9 @@ struct mt6375_gauge_data {
 	s64 anchor_charge_uah;
 	/* When the current last dropped below MT6375_GAUGE_REST_UA, or 0 */
 	unsigned long rest_since;
+
+	/* Accumulated charge when user space was last told after a sleep */
+	s64 notified_uah;
 };
 
 /* Returns battery terminal voltage in microvolts */
@@ -597,6 +600,28 @@ static void mt6375_gauge_remove(struct platform_device *pdev)
 	power_supply_put_battery_info(ddata->psy, ddata->info);
 }
 
+/*
+ * User space polls the battery, but its timers stand still while the system
+ * sleeps. Tell it when the charge moved by a percent meanwhile.
+ */
+static int mt6375_gauge_resume(struct device *dev)
+{
+	struct mt6375_gauge_data *ddata = dev_get_drvdata(dev);
+	s64 uah;
+
+	if (mt6375_gauge_read_charge(ddata, &uah))
+		return 0;
+
+	if (abs(uah - ddata->notified_uah) >= ddata->info->charge_full_design_uah / 100) {
+		ddata->notified_uah = uah;
+		power_supply_changed(ddata->psy);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6375_gauge_pm_ops, NULL, mt6375_gauge_resume);
+
 static const struct of_device_id mt6375_gauge_of_match[] = {
 	{ .compatible = "mediatek,mt6375-gauge" },
 	{}
@@ -607,6 +632,7 @@ static struct platform_driver mt6375_gauge_driver = {
 	.driver = {
 		.name = "mt6375-gauge",
 		.of_match_table = mt6375_gauge_of_match,
+		.pm = pm_sleep_ptr(&mt6375_gauge_pm_ops),
 	},
 	.probe = mt6375_gauge_probe,
 	.remove = mt6375_gauge_remove,
