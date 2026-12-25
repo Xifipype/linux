@@ -65,13 +65,16 @@ static unsigned long get_target_state(struct thermal_instance *instance,
 				     min(instance->lower + 1, instance->upper),
 				     instance->upper);
 	} else if (trend == THERMAL_TREND_DROPPING) {
-		if (cur_state <= instance->lower)
-			return THERMAL_NO_TARGET;
-
 		/*
 		 * If 'throttle' is false, no mitigation is necessary, so
-		 * request the lower state for this instance.
+		 * request the lower state for this instance and then nothing.
+		 * Go by the target of the instance, because cur_state can come
+		 * from another zone.
 		 */
+		if (instance->target == THERMAL_NO_TARGET ||
+		    instance->target <= instance->lower)
+			return THERMAL_NO_TARGET;
+
 		return instance->lower;
 	}
 
