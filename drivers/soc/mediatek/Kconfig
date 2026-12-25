@@ -161,4 +161,14 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config MTK_VCP
+	tristate "MediaTek video companion processor (VCP)"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC && OF && HAS_DMA
+	help
+	  The video codecs of some MediaTek SoCs, for example the MT6878, are
+	  run by firmware on a RISC-V core. This driver starts the core and
+	  passes messages to it. It is needed for hardware video decoding and
+	  encoding.
+
 endmenu
