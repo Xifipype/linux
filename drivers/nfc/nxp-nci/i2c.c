@@ -46,6 +46,8 @@ struct nxp_nci_i2c_phy {
 	bool thn31;
 	struct nci_ctrl_hdr hdr;	/* waits for its payload if plen != 0 */
 	unsigned long last_xfer;	/* in jiffies, to know if it sleeps */
+
+	bool resume_poll;
 };
 
 static int nxp_nci_i2c_set_mode(void *phy_id,
@@ -431,6 +433,41 @@ static void nxp_nci_i2c_remove(struct i2c_client *client)
 	free_irq(client->irq, phy);
 }
 
+/*
+ * Nobody can talk to a tag while the system sleeps, but the field that looks
+ * for one takes a lot of power: turn it off meanwhile.
+ */
+static int nxp_nci_i2c_suspend(struct device *dev)
+{
+	struct nxp_nci_i2c_phy *phy = dev_get_drvdata(dev);
+	struct nfc_dev *nfc_dev = phy->ndev->nfc_dev;
+
+	device_lock(&nfc_dev->dev);
+	phy->resume_poll = nfc_dev->dev_up && nfc_dev->polling;
+	if (phy->resume_poll)
+		nfc_dev->ops->stop_poll(nfc_dev);
+	device_unlock(&nfc_dev->dev);
+
+	return 0;
+}
+
+static int nxp_nci_i2c_resume(struct device *dev)
+{
+	struct nxp_nci_i2c_phy *phy = dev_get_drvdata(dev);
+	struct nci_dev *ndev = phy->ndev;
+	struct nfc_dev *nfc_dev = ndev->nfc_dev;
+
+	device_lock(&nfc_dev->dev);
+	if (phy->resume_poll && nfc_dev->dev_up && nfc_dev->polling &&
+	    nfc_dev->ops->start_poll(nfc_dev, ndev->poll_prots, 0))
+		nfc_err(dev, "Cannot look for tags again\n");
+	device_unlock(&nfc_dev->dev);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(nxp_nci_i2c_pm_ops, nxp_nci_i2c_suspend, nxp_nci_i2c_resume);
+
 static const struct i2c_device_id nxp_nci_i2c_id_table[] = {
 	{ .name = "nxp-nci_i2c" },
 	{ }
@@ -459,6 +496,7 @@ static struct i2c_driver nxp_nci_i2c_driver = {
 		   .name = NXP_NCI_I2C_DRIVER_NAME,
 		   .acpi_match_table = ACPI_PTR(acpi_id),
 		   .of_match_table = of_nxp_nci_i2c_match,
+		   .pm = pm_sleep_ptr(&nxp_nci_i2c_pm_ops),
 		  },
 	.probe = nxp_nci_i2c_probe,
 	.id_table = nxp_nci_i2c_id_table,
