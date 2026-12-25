@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6878-vcp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek video companion processor (VCP)
+
+maintainers:
+  - AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
+
+description:
+  A RISC-V core whose firmware runs the video decoder and encoder. The boot
+  loader puts the firmware into reserved memory and the secure monitor starts
+  it. The processors talk through hardware mailboxes and shared memory.
+
+properties:
+  compatible:
+    const: mediatek,mt6878-vcp
+
+  reg:
+    items:
+      - description: Interrupts to and from the power manager
+      - description: State of the core
+      - description: Mailboxes
+
+  reg-names:
+    items:
+      - const: cfg
+      - const: core
+      - const: mbox
+
+  interrupts:
+    maxItems: 6
+
+  interrupt-names:
+    items:
+      - const: mbox0
+      - const: mbox1
+      - const: mbox2
+      - const: mbox3
+      - const: mbox4
+      - const: wdt
+
+  clocks:
+    items:
+      - description: Clock mux of the core
+      - description: Parent of the mux for normal operation
+      - description: 26 MHz parent of the mux
+
+  clock-names:
+    items:
+      - const: sel
+      - const: main
+      - const: 26m
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - iommus
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt6878-clock.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/power/mediatek,mt6878-power.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        remoteproc@1ec24000 {
+            compatible = "mediatek,mt6878-vcp";
+            reg = <0 0x1ec24000 0 0x1000>,
+                  <0 0x1ec30000 0 0x1000>,
+                  <0 0x1ecfb000 0 0x5000>;
+            reg-names = "cfg", "core", "mbox";
+            interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_HIGH 0>,
+                         <GIC_SPI 203 IRQ_TYPE_LEVEL_HIGH 0>,
+                         <GIC_SPI 204 IRQ_TYPE_LEVEL_HIGH 0>,
+                         <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH 0>,
+                         <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH 0>,
+                         <GIC_SPI 200 IRQ_TYPE_LEVEL_HIGH 0>;
+            interrupt-names = "mbox0", "mbox1", "mbox2", "mbox3", "mbox4",
+                              "wdt";
+            clocks = <&topckgen CLK_TOP_MMUP_SEL>,
+                     <&topckgen CLK_TOP_MAINPLL_D3>,
+                     <&topckgen CLK_TOP_TCK_26M_MX9>;
+            clock-names = "sel", "main", "26m";
+            iommus = <&disp_iommu 0x2a1>;
+            power-domains = <&spm MT6878_POWER_DOMAIN_MM_PROC>;
+        };
+    };
