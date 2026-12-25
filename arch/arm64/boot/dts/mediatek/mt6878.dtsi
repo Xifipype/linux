@@ -298,7 +298,7 @@
 		#size-cells = <1>;
 
 		performance: performance-controller@11bc00 {
-			compatible = "mediatek,cpufreq-hw";
+			compatible = "mediatek,mt6878-cpufreq-hw", "mediatek,cpufreq-hw";
 			reg = <0x0011bc10 0x120>,
 			      <0x0011bd30 0x120>;
 			#performance-domain-cells = <1>;
