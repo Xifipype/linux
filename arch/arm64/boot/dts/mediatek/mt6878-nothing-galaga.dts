@@ -607,6 +607,53 @@
 			};
 		};
 
+		/* The load of the battery: 1 low, 2 high current, 3 almost empty */
+		brownout-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&mt6375_gauge>;
+
+			trips {
+				brownout_low: trip-low {
+					temperature = <1000>;
+					hysteresis = <500>;
+					type = "passive";
+				};
+
+				brownout_current: trip-current {
+					temperature = <2000>;
+					hysteresis = <500>;
+					type = "passive";
+				};
+
+				brownout_critical: trip-critical {
+					temperature = <3000>;
+					hysteresis = <500>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&brownout_low>;
+					cooling-device = <&cpu_little_brownout 1 1>,
+							 <&cpu_big_brownout 1 1>,
+							 <&gpu_brownout 1 1>;
+				};
+
+				map1 {
+					trip = <&brownout_current>;
+					cooling-device = <&cpu_little_brownout 2 2>,
+							 <&cpu_big_brownout 2 2>;
+				};
+
+				map2 {
+					trip = <&brownout_critical>;
+					cooling-device = <&gpu_brownout 2 2>;
+				};
+			};
+		};
+
 		usb-port-thermal {
 			polling-delay = <0>;
 			polling-delay-passive = <0>;
@@ -906,6 +953,27 @@
 		compatible = "frequency-limit-cooling";
 		device = <&gpu>;
 		limits-hz = <700000000>;
+		#cooling-cells = <2>;
+	};
+
+	cpu_little_brownout: cpu-little-brownout {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu0>;
+		limits-hz = <1200000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	cpu_big_brownout: cpu-big-brownout {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu4>;
+		limits-hz = <1700000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	gpu_brownout: gpu-brownout {
+		compatible = "frequency-limit-cooling";
+		device = <&gpu>;
+		limits-hz = <700000000 300000000>;
 		#cooling-cells = <2>;
 	};
 
@@ -1623,6 +1691,13 @@
 			io-channel-names = "vbat";
 			monitored-battery = <&battery>;
 			shunt-resistor-micro-ohms = <2000>;
+			interrupts = <MT6375_GM30_EVT>;
+			#thermal-sensor-cells = <0>;
+			mediatek,overcurrent-microamp = <8000000 7000000>;
+			mediatek,low-voltage-limits =
+				<10 3100 3550 2900 3100>,
+				<0 3400 4400 3100 3400>,
+				<(-40) 4900 5000 4400 4900>;
 		};
 
 		mt6375_tcpc: tcpc {
