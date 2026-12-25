@@ -11,7 +11,7 @@ config VIDEO_MEDIATEK_VCODEC_VCP
 	help
 	  Video codecs of MediaTek SoCs that are run by firmware on the video
 	  companion processor, like on the MT6878. They decode H.264, HEVC and
-	  VP9.
+	  VP9 and encode H.264 and HEVC.
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called mtk-vcodec-vcp.

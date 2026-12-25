@@ -727,6 +727,7 @@ static const struct dev_pm_ops vcodec_pm_ops = {
 
 static const struct of_device_id vcodec_of_match[] = {
 	{ .compatible = "mediatek,mt6878-vcodec-dec", .data = &vcodec_dec_info },
+	{ .compatible = "mediatek,mt6878-vcodec-enc", .data = &vcodec_enc_info },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, vcodec_of_match);
