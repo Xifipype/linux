@@ -22,6 +22,8 @@
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
 
+#include <drm/drm_panel.h>
+
 #define EPH861X_HEADER_LEN		3
 #define EPH861X_MAX_LEN			3072
 #define EPH861X_MAX_TOUCHES		10
@@ -48,6 +50,8 @@ struct eph861x {
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *reset_gpio;
 	struct completion irq_done;
+	struct drm_panel_follower follower;
+	bool asleep;
 	u8 *tx;
 	u8 *rx;
 };
@@ -195,6 +199,44 @@ static int eph861x_power_on(struct eph861x *ts)
 	return devm_add_action_or_reset(&ts->spi->dev, eph861x_power_off, ts);
 }
 
+static void eph861x_sleep(struct eph861x *ts)
+{
+	if (ts->asleep)
+		return;
+
+	ts->asleep = true;
+	disable_irq(ts->spi->irq);
+	input_mt_drop_unused(ts->input);
+	input_mt_sync_frame(ts->input);
+	input_sync(ts->input);
+}
+
+static void eph861x_wake(struct eph861x *ts)
+{
+	if (!ts->asleep)
+		return;
+
+	ts->asleep = false;
+	enable_irq(ts->spi->irq);
+}
+
+static int eph861x_panel_prepared(struct drm_panel_follower *follower)
+{
+	eph861x_wake(container_of(follower, struct eph861x, follower));
+	return 0;
+}
+
+static int eph861x_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	eph861x_sleep(container_of(follower, struct eph861x, follower));
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs eph861x_follower_funcs = {
+	.panel_prepared = eph861x_panel_prepared,
+	.panel_unpreparing = eph861x_panel_unpreparing,
+};
+
 static int eph861x_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -268,17 +310,19 @@ static int eph861x_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(dev, ret, "no answer from the controller\n");
 
+	if (drm_is_panel_follower(dev)) {
+		ts->follower.funcs = &eph861x_follower_funcs;
+		ret = devm_drm_panel_add_follower(dev, &ts->follower);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to follow the panel\n");
+	}
+
 	return input_register_device(input);
 }
 
 static int eph861x_suspend(struct device *dev)
 {
-	struct eph861x *ts = dev_get_drvdata(dev);
-
-	disable_irq(ts->spi->irq);
-	input_mt_drop_unused(ts->input);
-	input_mt_sync_frame(ts->input);
-	input_sync(ts->input);
+	eph861x_sleep(dev_get_drvdata(dev));
 	return 0;
 }
 
@@ -286,7 +330,9 @@ static int eph861x_resume(struct device *dev)
 {
 	struct eph861x *ts = dev_get_drvdata(dev);
 
-	enable_irq(ts->spi->irq);
+	/* Otherwise the panel wakes it */
+	if (!ts->follower.funcs)
+		eph861x_wake(ts);
 	return 0;
 }
 

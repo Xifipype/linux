@@ -363,6 +363,7 @@ config TOUCHSCREEN_EGALAX_SERIAL
 config TOUCHSCREEN_EPH861X
 	tristate "ESWIN EPH861x SPI touchscreen"
 	depends on SPI_MASTER
+	depends on DRM || !DRM
 	select CRC8
 	help
 	  Say Y here if you have a touchscreen with an ESWIN EPH861x
