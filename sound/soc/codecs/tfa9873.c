@@ -17,6 +17,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
 #include <sound/pcm_params.h>
@@ -35,6 +36,15 @@
 #define TFA9873_KEY1			0x0f
 #define TFA9873_STATUS0			0x10	/* sticky, cleared by reading */
 #define TFA9873_CLKS			BIT(6)
+#define TFA9873_IRQ_STATUS		0x40
+#define TFA9873_IRQ_CLEAR		0x44
+#define TFA9873_IRQ_ENABLE		0x48
+#define TFA9873_IRQ_VDDS		BIT(0)
+#define TFA9873_IRQ_OTDS		BIT(2)
+#define TFA9873_IRQ_OCPR		BIT(3)
+#define TFA9873_IRQ_UVDS		BIT(4)
+#define TFA9873_IRQ_ALL			(TFA9873_IRQ_VDDS | TFA9873_IRQ_OTDS | \
+					 TFA9873_IRQ_OCPR | TFA9873_IRQ_UVDS)
 #define TFA9873_GAIN			0x5f
 #define TFA9873_TDMSPKG_SHIFT		6	/* attenuation from 21 dB, 1 dB steps */
 #define TFA9873_KEY2			0xa0
@@ -191,6 +201,10 @@ static int tfa9873_start(struct tfa9873 *tfa)
 		return ret;
 	}
 
+	ret = regmap_set_bits(tfa->regmap, TFA9873_IRQ_ENABLE, TFA9873_IRQ_ALL);
+	if (ret)
+		return ret;
+
 	return regmap_set_bits(tfa->regmap, TFA9873_SYS_CTRL0, TFA9873_AMPE);
 }
 
@@ -274,6 +288,34 @@ static const struct snd_soc_component_driver tfa9873_component_driver = {
 	.endianness = 1,
 };
 
+/* The chip protects itself and recovers alone, all that is left is to tell */
+static irqreturn_t tfa9873_irq(int irq, void *data)
+{
+	struct tfa9873 *tfa = data;
+	unsigned int val, status;
+
+	/* The line has to go up in between for the next falling edge */
+	regmap_write(tfa->regmap, TFA9873_IRQ_ENABLE, 0);
+
+	if (regmap_read(tfa->regmap, TFA9873_STATUS0, &status) ||
+	    regmap_read(tfa->regmap, TFA9873_IRQ_STATUS, &val))
+		val = 0;
+	val &= TFA9873_IRQ_ALL;
+	if (val) {
+		regmap_write(tfa->regmap, TFA9873_IRQ_CLEAR, val);
+		dev_warn_ratelimited(tfa->dev, "fault:%s%s%s%s, status 0x%04x\n",
+				     val & TFA9873_IRQ_VDDS ? " supply" : "",
+				     val & TFA9873_IRQ_OTDS ? " temperature" : "",
+				     val & TFA9873_IRQ_OCPR ? " overcurrent" : "",
+				     val & TFA9873_IRQ_UVDS ? " undervoltage" : "",
+				     status);
+	}
+
+	regmap_write(tfa->regmap, TFA9873_IRQ_ENABLE, TFA9873_IRQ_ALL);
+
+	return val ? IRQ_HANDLED : IRQ_NONE;
+}
+
 static int tfa9873_i2c_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
@@ -313,6 +355,13 @@ static int tfa9873_i2c_probe(struct i2c_client *i2c)
 	ret = tfa9873_init(tfa);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to configure the chip\n");
+
+	if (i2c->irq) {
+		ret = devm_request_threaded_irq(dev, i2c->irq, NULL, tfa9873_irq,
+						IRQF_ONESHOT, dev_name(dev), tfa);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to request IRQ\n");
+	}
 
 	return devm_snd_soc_register_component(dev, &tfa9873_component_driver,
 					       &tfa9873_dai, 1);
