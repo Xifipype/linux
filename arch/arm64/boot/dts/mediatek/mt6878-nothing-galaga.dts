@@ -905,7 +905,8 @@
 		pins {
 			pinmux = <PINMUX_GPIO42__FUNC_GPIO42>,
 				 <PINMUX_GPIO43__FUNC_GPIO43>,
-				 <PINMUX_GPIO44__FUNC_GPIO44>;
+				 <PINMUX_GPIO44__FUNC_GPIO44>,
+				 <PINMUX_GPIO45__FUNC_GPIO45>;
 			input-enable;
 			bias-pull-down;
 		};
@@ -915,7 +916,9 @@
 		pins {
 			pinmux = <PINMUX_GPIO42__FUNC_I2SIN4_BCK>,
 				 <PINMUX_GPIO43__FUNC_I2SIN4_LRCK>,
-				 <PINMUX_GPIO44__FUNC_I2SOUT4_DATA0>;
+				 <PINMUX_GPIO44__FUNC_I2SOUT4_DATA0>,
+				 <PINMUX_GPIO45__FUNC_I2SIN4_DATA0>;
+			input-schmitt-enable;
 			bias-disable;
 		};
 	};
