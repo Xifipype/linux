@@ -44,9 +44,12 @@
 #define SMI_LARB_CMD_THRT_CON		0x24
 #define SMI_LARB_THRT_RD_NU_LMT_MSK	GENMASK(7, 4)
 #define SMI_LARB_THRT_RD_NU_LMT		(5 << 4)
+#define SMI_LARB_THRT_MT6878		0x370256
 
 #define SMI_LARB_SW_FLAG		0x40
 #define SMI_LARB_SW_FLAG_1		0x1
+
+#define SMI_LARB_DISABLE_ULTRA		0x70
 
 #define SMI_LARB_OSTDL_PORT		0x200
 #define SMI_LARB_OSTDL_PORTx(id)	(SMI_LARB_OSTDL_PORT + (((id) & 0x1f) << 2))
@@ -80,6 +83,7 @@
 /* general */
 #define SMI_LARB_NONSEC_CON(id)		(0x380 + ((id) * 4))
 #define F_MMU_EN			BIT(0)
+#define F_BW_THRT_EN			BIT(3)
 #define BANK_SEL(id)			({		\
 	u32 _id = (id) & 0x3;				\
 	(_id << 8 | _id << 10 | _id << 12 | _id << 14);	\
@@ -555,13 +559,62 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt8195 = {
 };
 
 /*
+ * The video codec larbs of the MT6878. Their masters are run by the codec
+ * firmware, no IOMMU binds them. Make sure that they never bypass the M4U and
+ * limit what they may have in flight, so that the display is not starved.
+ */
+static int mtk_smi_larb_config_port_mt6878(struct device *dev)
+{
+	static const u8 vdec[] = {
+		0x2f, 0x1e, 0x09, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x05,
+		0x01, 0x17,
+	};
+	static const u8 venc[] = {
+		0x20, 0x02, 0x01, 0x01, 0x01, 0x04, 0x02, 0x01, 0x01, 0x02,
+		0x02, 0x01, 0x0a, 0x05, 0x04,
+	};
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+	const u8 *ostd;
+	u32 id = 0;
+	int i, nr;
+
+	of_property_read_u32(dev->of_node, "mediatek,larb-id", &id);
+	switch (id) {
+	case 4:
+		ostd = vdec;
+		nr = ARRAY_SIZE(vdec);
+		break;
+	case 7:
+		ostd = venc;
+		nr = ARRAY_SIZE(venc);
+		break;
+	default:
+		return mtk_smi_larb_config_port_gen2_general(dev);
+	}
+
+	for (i = 0; i < nr; i++)
+		writel_relaxed(ostd[i], larb->base + SMI_LARB_OSTDL_PORTx(i));
+
+	writel_relaxed(SMI_LARB_THRT_MT6878, larb->base + SMI_LARB_CMD_THRT_CON);
+	writel_relaxed(SMI_LARB_SW_FLAG_1, larb->base + SMI_LARB_SW_FLAG);
+	writel_relaxed(~0, larb->base + SMI_LARB_DISABLE_ULTRA);
+
+	for (i = 0; i < nr; i++)
+		writel(readl_relaxed(larb->base + SMI_LARB_NONSEC_CON(i)) |
+		       F_MMU_EN | F_BW_THRT_EN,
+		       larb->base + SMI_LARB_NONSEC_CON(i));
+
+	return 0;
+}
+
+/*
  * MT6878 has no upstream IOMMU support yet; the display larbs run with the
  * ports left in their power-on (bypass/physical) state, so no ostd/flags are
  * needed. config_port is a no-op when no IOMMU bound (see the !larb->mmu guard
  * in mtk_smi_larb_config_port_gen2_general).
  */
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt6878 = {
-	.config_port                = mtk_smi_larb_config_port_gen2_general,
+	.config_port                = mtk_smi_larb_config_port_mt6878,
 	/*
 	 * larb 21 is a fake larb that stands in for the GCE/CMDQ master so it
 	 * can attach to the display IOMMU; it has no real SMI-larb registers,
