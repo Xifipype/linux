@@ -25,11 +25,18 @@ properties:
     items:
       - description: GPS (conn_gps) register window
       - description: shared conn_infra register window
+      - description:
+          word that tells the modem that the receiver is on, so that it blanks
+          its bursts
+      - description:
+          source selection of the thermistor interface (TIA2) for the GPS
 
   reg-names:
     items:
       - const: conn_gps
       - const: conn_infra
+      - const: md_status
+      - const: tia2_rc_sel
 
   interrupts:
     items:
@@ -75,8 +82,10 @@ examples:
         gps@18c00000 {
             compatible = "mediatek,mt6878-gps";
             reg = <0x0 0x18c00000 0x0 0x100000>,
-                  <0x0 0x18000000 0x0 0x100000>;
-            reg-names = "conn_gps", "conn_infra";
+                  <0x0 0x18000000 0x0 0x100000>,
+                  <0x0 0x1c000000 0x0 0x4>,
+                  <0x0 0x1c013060 0x0 0x4>;
+            reg-names = "conn_gps", "conn_infra", "md_status", "tia2_rc_sel";
             interrupts = <GIC_SPI 379 IRQ_TYPE_LEVEL_HIGH 0>,
                          <GIC_SPI 380 IRQ_TYPE_LEVEL_HIGH 0>,
                          <GIC_SPI 381 IRQ_TYPE_LEVEL_HIGH 0>,
