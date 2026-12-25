@@ -154,6 +154,18 @@ struct drm_panel_funcs {
 			const struct drm_display_mode *mode);
 
 	/**
+	 * @get_idle_mode:
+	 *
+	 * Return the mode that shows a picture which does not change with the
+	 * least power, or NULL if the panel should stay in its current mode.
+	 * The host switches with @set_mode.
+	 *
+	 * This function is optional.
+	 */
+	const struct drm_display_mode *
+	(*get_idle_mode)(struct drm_panel *panel);
+
+	/**
 	 * @debugfs_init:
 	 *
 	 * Allows panels to create panels-specific debugfs files.

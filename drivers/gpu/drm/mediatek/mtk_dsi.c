@@ -8,6 +8,7 @@
 #include <linux/component.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
@@ -196,6 +197,11 @@
 	(type == MIPI_DSI_GENERIC_READ_REQUEST_2_PARAM) || \
 	(type == MIPI_DSI_DCS_READ))
 
+static unsigned int idle_refresh_ms = 3000;
+module_param(idle_refresh_ms, uint, 0644);
+MODULE_PARM_DESC(idle_refresh_ms,
+		 "Time without a new frame until the refresh rate drops, 0 to disable (default: 3000 ms)");
+
 struct mtk_phy_timing {
 	u32 lpx;
 	u32 da_hs_prepare;
@@ -253,6 +259,7 @@ struct mtk_dsi {
 	struct drm_dsc_config *dsc;
 	struct drm_display_mode mode;
 	struct videomode vm;		/* timing that is running */
+	struct delayed_work idle_work;
 	struct mtk_phy_timing phy_timing;
 	int refcount;
 	bool enabled;
@@ -1119,6 +1126,7 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 	if (!dsi->enabled)
 		return;
 
+	cancel_delayed_work_sync(&dsi->idle_work);
 	dsi->enabled = false;
 }
 
@@ -1295,6 +1303,16 @@ static void mtk_dsi_switch_mode(struct mtk_dsi *dsi,
 	mutex_unlock(&dsi->transfer_lock);
 }
 
+static void mtk_dsi_idle_work(struct work_struct *work)
+{
+	struct mtk_dsi *dsi = container_of(work, struct mtk_dsi, idle_work.work);
+	const struct drm_display_mode *mode;
+
+	mode = dsi->panel->funcs->get_idle_mode(dsi->panel);
+	if (mode && drm_mode_vrefresh(mode) < drm_mode_vrefresh(&dsi->mode))
+		mtk_dsi_switch_mode(dsi, mode);
+}
+
 /* Called with every commit */
 void mtk_dsi_ddp_set_mode(struct device *dev, const struct drm_display_mode *mode)
 {
@@ -1303,8 +1321,13 @@ void mtk_dsi_ddp_set_mode(struct device *dev, const struct drm_display_mode *mod
 	if (!dsi->enabled || !mtk_dsi_ddp_can_set_mode(dev))
 		return;
 
+	cancel_delayed_work_sync(&dsi->idle_work);
 	drm_mode_copy(&dsi->mode, mode);
 	mtk_dsi_switch_mode(dsi, &dsi->mode);
+
+	if (dsi->panel->funcs->get_idle_mode && idle_refresh_ms)
+		schedule_delayed_work(&dsi->idle_work,
+				      msecs_to_jiffies(idle_refresh_ms));
 }
 
 /*
@@ -1740,6 +1763,8 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &dsi->transfer_lock);
 	if (ret)
 		return ret;
+
+	INIT_DELAYED_WORK(&dsi->idle_work, mtk_dsi_idle_work);
 
 	platform_set_drvdata(pdev, dsi);
 
