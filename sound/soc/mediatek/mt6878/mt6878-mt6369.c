@@ -171,16 +171,6 @@ static int mt6878_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 	regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, 0xff, 0xb8);
 	mt6369_mtkaif_calibration_disable(cmpnt_codec);
 
-	/*
-	 * The codec calibration teardown leaves the MTKAIF calibration-mode
-	 * bits set in MTKAIF_CAL_CON, but the stock codec runs normal playback
-	 * with those bits cleared (the register reads 0 during stock earpiece
-	 * playback). Leaving them set keeps the RX interface in calibration
-	 * mode, so clear them here once calibration has finished.
-	 */
-	snd_soc_component_update_bits(cmpnt_codec, MT6369_AUD_TOP_CKPDN_CON0,
-				      0x66, 0x00);
-
 	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
 	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
 	pm_runtime_put(afe->dev);

@@ -8,10 +8,7 @@
  * relative of the MT6359 codec (same downlink/output topology) but is reached
  * over SPMI with single-byte registers, so it has its own register map.
  *
- * This is an incremental bring-up: the downlink earpiece (receiver) output
- * path is implemented; the headphone, line-out, uplink (microphone) and the
- * downlink digital clock/charge-pump supplies are still to come, as is the
- * 26 MHz DCXO enable that lives in the companion MT6685 clock buffer.
+ * The supplies and their order are those of the vendor driver.
  */
 
 #include <linux/mfd/mt6685.h>
@@ -31,7 +28,6 @@ struct mt6369_priv {
 	struct regmap *regmap;
 	int hp_cal;		/* HP DC-offset trim from the PMIC efuse */
 	bool ul_active;		/* capture (uplink) stream powered */
-	bool dl_active;		/* playback (downlink) stream powered */
 	bool spk_on;		/* lineout analog output stage powered */
 	bool rcv_on;		/* receiver analog output stage powered */
 	bool mic_muted;		/* "Mic Capture Switch" off */
@@ -61,6 +57,84 @@ static void mt6369_zcd_enable(struct mt6369_priv *priv, bool enable, int device)
 	regmap_update_bits(priv->regmap, MT6369_AUDDEC_ANA_CON128, 0x1, 0x1);
 }
 
+/* Negative charge pump of the outputs. From mt_ncp_event(). */
+static int mt_ncp_event(struct snd_soc_dapm_widget *w,
+			struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	struct regmap *regmap = priv->regmap;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* 26 MHz / 43 = 604 kHz, 100 us soft start */
+		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x1);
+		regmap_write(regmap, MT6369_AUDNCP_CLKDIV_CON2, 0x2c);
+		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON0, 0x1, 0x1);
+		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON4, 0x3, 0x3);
+		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x0);
+		usleep_range(250, 270);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x1);
+		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x0);
+		break;
+	}
+
+	return 0;
+}
+
+/* Reference, LDOs and bias current of the outputs. */
+static int mt_dl_power_event(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	struct regmap *regmap = priv->regmap;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* Reduce the ESD resistance of AU_REFN. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
+		usleep_range(250, 270);
+
+		/* Cap-less LDOs (1.5 V), the remote sense first. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x10);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x40, 0x40);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x04, 0x04);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x10, 0x10);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x01, 0x01);
+
+		/* NV regulator (-1.2 V). */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x1);
+		usleep_range(100, 120);
+
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON22, 0x10, 0x0);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON22, 0x10, 0x10);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x01, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x10, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x04, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON25, 0x40, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x0);
+		break;
+	}
+
+	return 0;
+}
+
+/* Bias currents: ZCD 4 uA, receiver, headphone and lineout 5 uA. */
+static void mt6369_output_bias(struct regmap *regmap)
+{
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0xc0, 0x40);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0xc, 0x4);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0x3, 0x1);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0x30, 0x10);
+}
+
 /* Downlink earpiece (receiver) analog output. Recovered from mt_rcv_event(). */
 static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 			struct snd_kcontrol *kcontrol, int event)
@@ -71,30 +145,10 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
-
-		/* Negative charge pump for the class-AB amplifier. */
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x1);
-		regmap_write(regmap, MT6369_AUDNCP_CLKDIV_CON2, 0x2c);
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON0, 0x1, 0x1);
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON4, 0x3, 0x3);
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x0);
-		usleep_range(250, 270);
-
-		/* Internal LDO. */
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x10);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON25, 0x55);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x1);
-		usleep_range(100, 120);
-
 		/* Receiver bias. */
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0x10, 0x10);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON22, 0x10, 0x0);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON21, 0x70, 0x20);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0xc0, 0x40);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0xc, 0x4);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0x3, 0x1);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0x30, 0x10);
+		mt6369_output_bias(regmap);
 
 		/* Enable the receiver amplifier. */
 		regmap_write(regmap, MT6369_AUDDEC_ANA_CON10, 0x90);
@@ -109,7 +163,7 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		 * muted while playing.
 		 */
 		regmap_write(regmap, MT6369_AUDDEC_ANA_CON133, priv->rcv_gain);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x11, 0x1);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x1);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0x9, 0x9);
 		regmap_write(regmap, MT6369_AUDDEC_ANA_CON16, 0x1);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0xc, 0x8);
@@ -193,23 +247,6 @@ static void mt6369_spk_enable(struct mt6369_priv *priv)
 {
 	struct regmap *regmap = priv->regmap;
 
-	/* Reduce AU_REFN ESD resistance. */
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
-
-	/* Charge-pump (NCP): on, 604 kHz, toggle, 100us soft-start, enable. */
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x1);
-	regmap_write(regmap, MT6369_AUDNCP_CLKDIV_CON2, 0x2c);
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON0, 0x1, 0x1);
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON4, 0x3, 0x3);
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x0);
-	usleep_range(250, 270);
-
-	/* Cap-less LDOs (1.5 V) and NV regulator (-1.2 V). */
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x10);
-	regmap_write(regmap, MT6369_AUDDEC_ANA_CON25, 0x55);
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x1);
-	usleep_range(100, 120);
-
 	/* Disable ZCD (ZCD_CON0 == ANA_CON128). */
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON128, 0x0);
 
@@ -266,9 +303,8 @@ static void mt6369_spk_disable(struct regmap *regmap)
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON12, 0x1, 0x0);
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON12, 0x2, 0x0);
 
-	/* Disable ZCD, restore AU_REFN ESD resistance. */
+	/* Disable ZCD. */
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON128, 0x0);
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x0);
 }
 
 /* Loudspeaker (HP/LO) analog output driver. */
@@ -402,6 +438,57 @@ static void mt6369_mtkaif_tx_enable(struct regmap *regmap)
 	regmap_update_bits(regmap, MT6369_AFE_AUD_PAD_TOP, 0xff, 0x13);
 }
 
+/* Uplink MTKAIF GPIO supply. From mt_ul_gpio_event(). */
+static int mt_ul_gpio_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	regmap_write(priv->regmap, MT6369_GPIO_MODE3_CLR, 0x3f);
+	if (event == SND_SOC_DAPM_PRE_PMU)
+		regmap_write(priv->regmap, MT6369_GPIO_MODE3_SET, 0x09);
+	else
+		regmap_update_bits(priv->regmap, MT6369_GPIO_DIR1, 0xc0, 0x0);
+
+	return 0;
+}
+
+/* 13 MHz clock and LDO of the ADCs. From mt_adc_clk_gen_event(). */
+static int mt_adc_clk_gen_event(struct snd_soc_dapm_widget *w,
+				struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	struct regmap *regmap = priv->regmap;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x20, 0x20);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x01, 0x01);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x04, 0x04);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x20, 0x20);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x04, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x20, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x01, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x20, 0x0);
+		break;
+	}
+
+	return 0;
+}
+
+/* The clocks need a moment before what depends on them is powered. */
+static int mt_clk_delay_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol, int event)
+{
+	usleep_range(250, 270);
+
+	return 0;
+}
+
 #define MT6369_PGA_INPUT_MASK		0xc0
 #define MT6369_PGA_L_ON			0x41	/* preamp on, input AIN0 */
 #define MT6369_PGA_R_ON			0xc1	/* preamp on, input AIN2 */
@@ -413,12 +500,27 @@ static unsigned int mt6369_pga_val(struct mt6369_priv *priv, unsigned int on)
 }
 
 /*
- * Uplink (microphone) capture path. The whole analog-mic -> ADC -> AFE-UL-SRC
- * -> MTKAIF-TX bring-up is emitted here in the exact order captured from a
- * stock capture ftrace (arecord on the primary mic): ADC clock, top clock,
- * MIC bias, the UL SRC datapath, the mic preamp (PGA) and ADC, the MTKAIF TX
- * link, then the UL SRC latch pulse. The teardown reverses it.
+ * Power an ADC up. It tunes itself then, and has to be started again if that
+ * ended at one of the limits.
  */
+static void mt6369_adc_enable(struct regmap *regmap, unsigned int adc,
+			      unsigned int rc_tune)
+{
+	unsigned int val = 0;
+
+	regmap_update_bits(regmap, adc, 0x10, 0x10);
+	usleep_range(500, 520);
+
+	regmap_read(regmap, rc_tune, &val);
+	val &= 0x1f;
+	if (val == 0x0 || val == 0x1f) {
+		regmap_update_bits(regmap, adc, 0x10, 0x0);
+		regmap_update_bits(regmap, adc, 0x10, 0x10);
+	}
+	usleep_range(500, 520);
+}
+
+/* Uplink (microphone) capture path: preamps, ADCs, MTKAIF TX and the UL SRC. */
 static int mt_mic_event(struct snd_soc_dapm_widget *w,
 			struct snd_kcontrol *kcontrol, int event)
 {
@@ -429,60 +531,22 @@ static int mt_mic_event(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		priv->ul_active = true;
-		/* ADC + top audio clock */
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x00);
-		regmap_write(regmap, MT6369_AUD_TOP_CKPDN, 0x3f);
-		regmap_write(regmap, MT6369_AUD_TOP_CKSEL, 0x09);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON12, 0x01);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x20);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x01);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x05);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x25);
 		/*
-		 * MTKAIF calibration-control idle for normal capture. During
-		 * full duplex the downlink owns this register and leaves it at
-		 * 0x00 (stock sets 0x60 for capture-only, 0x00 whenever playback
-		 * is co-active), so skip the capture-only value when a playback
-		 * is already running and let the downlink value stand.
-		 */
-		if (!priv->dl_active) {
-			regmap_write(regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x62);
-			regmap_write(regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x60);
-		}
-		/* MIC bias */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x20);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x21);
-		/*
-		 * Audio-top clock gate. 0x40 gates the downlink clock and is
-		 * correct for capture-only; whenever a playback is co-active the
-		 * downlink clock must stay on, so full duplex uses 0x00 (both
-		 * clocks on), matching the stock full-duplex register state.
-		 */
-		regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xc0);
-		regmap_write(regmap, MT6369_AUDIO_TOP_CON0,
-			     priv->dl_active ? 0x00 : 0x40);
-		regmap_write(regmap, MT6369_AFE_UL_DL_CON0, 0x01);
-		/*
-		 * ADC analog bias/reference. The stock codec keeps these two
-		 * registers resident (they read 0x74/0x07 even when idle); the
-		 * mainline driver never programmed them, which left the ADC
-		 * sampling a disconnected node and the uplink delivering only
-		 * zero samples. Recovered from a stock-vs-mainline register diff
-		 * of a live recording.
-		 */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON19, 0x74);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON21, 0x07);
-		/*
-		 * mic preamp (PGA) and ADC, both channels. The ADC registers
-		 * carry a static bit2 (0x04) in addition to the power-up bits:
-		 * stock reads 0x54; plain 0x50 lowers the level by about 24 dB.
+		 * mic preamp (PGA) and ADC, both channels. The gain in the ADC
+		 * registers is 24 dB, which the stock codec uses as well.
 		 */
 		regmap_write(regmap, MT6369_AUDENC_ANA_CON0,
 			     mt6369_pga_val(priv, MT6369_PGA_L_ON));
+		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x44);
+		usleep_range(1000, 1050);
 		regmap_write(regmap, MT6369_AUDENC_ANA_CON2,
 			     mt6369_pga_val(priv, MT6369_PGA_R_ON));
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x54);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x54);
+		regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x44);
+		usleep_range(1000, 1050);
+		mt6369_adc_enable(regmap, MT6369_AUDENC_ANA_CON1,
+				  MT6369_AUDENC_ANA_CON10);
+		mt6369_adc_enable(regmap, MT6369_AUDENC_ANA_CON3,
+				  MT6369_AUDENC_ANA_CON11);
 		/* MTKAIF TX link (protocol 2) */
 		mt6369_mtkaif_tx_enable(regmap);
 		/*
@@ -497,36 +561,14 @@ static int mt_mic_event(struct snd_soc_dapm_widget *w,
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		priv->ul_active = false;
+		regmap_write(regmap, MT6369_AFE_UL_SRC_CON1, 0x00);
 		/* MTKAIF TX off */
 		regmap_write(regmap, MT6369_AFE_AUD_PAD_TOP, 0x10);
 		/* ADC + PGA off */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x40);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x40);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON0, 0x40);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON2, 0xc0);
-		/*
-		 * UL SRC off + datapath reset. 0x2388 (AFE_UL_DL_CON0 top
-		 * enable) and 0x238f (AUDIO_TOP_CON0 clock gate) are shared with
-		 * the downlink, so only tear them down when no playback is
-		 * co-active; otherwise leave them powered for the downlink.
-		 */
-		if (!priv->dl_active) {
-			regmap_write(regmap, MT6369_AFE_UL_DL_CON0, 0x00);
-			regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xc0);
-			regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xf5);
-		}
-		/* MIC bias off */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x20);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x00);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON18, 0x00);
-		/* ADC clock off */
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x21);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x01);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x00);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x00);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON12, 0x00);
-		regmap_write(regmap, MT6369_AUD_TOP_CKPDN, 0x3f);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x10);
+		regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON1, 0x10, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON3, 0x10, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON0, 0x1, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON2, 0x1, 0x0);
 		break;
 	}
 
@@ -642,15 +684,25 @@ static void mt6369_codec_init_reg(struct mt6369_priv *priv)
 	 * Values captured verbatim from a working stock earpiece playback.
 	 */
 	regmap_write(regmap, 0x230f, 0x20);
-	regmap_write(regmap, 0x231d, 0x06);
-	regmap_write(regmap, MT6369_AFE_UL_DL_CON0, 0x01);
-	regmap_write(regmap, MT6369_AFE_DL_SRC2_CON0, 0x01);
-	regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0x30);
 	regmap_write(regmap, 0x23c8, 0x40);
 	regmap_write(regmap, MT6369_AUDIO_DIG_CFG0, 0x03);
 	regmap_write(regmap, MT6369_AUDIO_DIG_CFG1, 0x03);
 	regmap_write(regmap, 0x23da, 0x2c);
 	regmap_write(regmap, 0x2595, 0x01);
+
+	/* MICBIAS0 at 1.9 V */
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x20);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON18, 0x00);
+
+	/*
+	 * MICBIAS1 in low power mode and the mode of the accessory detection.
+	 * The stock codec keeps these two registers resident. Without them the
+	 * ADC sampled a disconnected node and the uplink delivered only zero
+	 * samples. Recovered from a stock-vs-mainline register diff of a live
+	 * recording.
+	 */
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON19, 0x74);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON21, 0x07);
 
 	mt6685_set_dcxo(false);
 }
@@ -676,18 +728,80 @@ static const struct snd_kcontrol_new mt6369_spk_switch =
 static const struct snd_kcontrol_new mt6369_rcv_switch =
 	SOC_DAPM_SINGLE_VIRT("Switch", 1);
 
+/* The order in which the vendor driver powers the supplies */
+enum {
+	MT6369_SEQ_DCXO,
+	MT6369_SEQ_AUDGLB,
+	MT6369_SEQ_GPIO,
+	MT6369_SEQ_CLKSQ,
+	MT6369_SEQ_ADC_CLKGEN,
+	MT6369_SEQ_TOP_CK,
+	MT6369_SEQ_TOP_CK_LAST,
+	MT6369_SEQ_MIC_BIAS,
+	MT6369_SEQ_AUD_TOP,
+	MT6369_SEQ_AUD_TOP_LAST,
+	MT6369_SEQ_SDM_FIFO_CLK,
+	MT6369_SEQ_DL_SDM,
+	MT6369_SEQ_NCP,
+	MT6369_SEQ_AFE,
+	MT6369_SEQ_DL_SRC,
+	MT6369_SEQ_DL_POWER,
+	MT6369_SEQ_LINEOUT,
+};
+
 static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 	/* Digital downlink from the AFE over the MTKAIF serial link. */
 	SND_SOC_DAPM_AIF_IN("AIF_RX", "mt6369-snd-codec-aif1 Playback", 0,
 			    SND_SOC_NOPM, 0, 0),
 
-	/* Downlink digital supplies: MTKAIF pins and the sigma-delta DAC. */
-	SND_SOC_DAPM_SUPPLY("DL GPIO", SND_SOC_NOPM, 0, 0, mt_dl_gpio_event,
-			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("DL SDM", SND_SOC_NOPM, 0, 0, mt_sdm_event,
-			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("DCXO", SND_SOC_NOPM, 0, 0, mt_dcxo_event,
-			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	/* Supplies of both directions */
+	SND_SOC_DAPM_SUPPLY_S("DCXO", MT6369_SEQ_DCXO, SND_SOC_NOPM, 0, 0,
+			      mt_dcxo_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("AUDGLB", MT6369_SEQ_AUDGLB,
+			      MT6369_AUDDEC_ANA_CON24, 4, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("CLKSQ", MT6369_SEQ_CLKSQ,
+			      MT6369_AUDENC_ANA_CON12, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIF_CK", MT6369_SEQ_TOP_CK,
+			      MT6369_AUD_TOP_CKPDN_CON0, 2, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUD_CK", MT6369_SEQ_TOP_CK_LAST,
+			      MT6369_AUD_TOP_CKPDN_CON0, 1, 1,
+			      mt_clk_delay_event,
+			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_AFE", MT6369_SEQ_AUD_TOP,
+			      MT6369_AUDIO_TOP_CON0, 0, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_PWR", MT6369_SEQ_AUD_TOP,
+			      MT6369_AUDIO_TOP_CON0, 2, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_RST", MT6369_SEQ_AUD_TOP_LAST,
+			      MT6369_AUDIO_TOP_CON0, 7, 1,
+			      mt_clk_delay_event,
+			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY_S("AFE_ON", MT6369_SEQ_AFE,
+			      MT6369_AFE_UL_DL_CON0, 0, 0, NULL, 0),
+
+	/* Downlink supplies */
+	SND_SOC_DAPM_SUPPLY_S("DL GPIO", MT6369_SEQ_GPIO, SND_SOC_NOPM, 0, 0,
+			      mt_dl_gpio_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("AUDNCP_CK", MT6369_SEQ_TOP_CK,
+			      MT6369_AUD_TOP_CKPDN_CON0, 6, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("ZCD13M_CK", MT6369_SEQ_TOP_CK,
+			      MT6369_AUD_TOP_CKPDN_CON0, 5, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_DAC", MT6369_SEQ_AUD_TOP,
+			      MT6369_AUDIO_TOP_CON0, 6, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("SDM_FIFO_CLK", MT6369_SEQ_SDM_FIFO_CLK,
+			      MT6369_AFUNC_AUD_CON4, 1, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("DL SDM", MT6369_SEQ_DL_SDM, SND_SOC_NOPM, 0, 0,
+			      mt_sdm_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("NCP", MT6369_SEQ_NCP, SND_SOC_NOPM, 0, 0,
+			      mt_ncp_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("DL SRC", MT6369_SEQ_DL_SRC,
+			      MT6369_AFE_DL_SRC2_CON0, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("DL Power", MT6369_SEQ_DL_POWER,
+			      SND_SOC_NOPM, 0, 0, mt_dl_power_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_DAC("DACL", NULL, SND_SOC_NOPM, 0, 0),
 
@@ -716,8 +830,9 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 	SND_SOC_DAPM_SWITCH("Receiver Switch", SND_SOC_NOPM, 0, 0,
 			    &mt6369_rcv_switch),
 
-	SND_SOC_DAPM_SUPPLY("Lineout Driver", SND_SOC_NOPM, 0, 0, mt_spk_event,
-			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("Lineout Driver", MT6369_SEQ_LINEOUT,
+			      SND_SOC_NOPM, 0, 0, mt_spk_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_OUTPUT("Speaker"),
 	SND_SOC_DAPM_OUTPUT("Receiver Amp"),
@@ -726,7 +841,21 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT("AIF_TX", "mt6369-snd-codec-aif1 Capture", 0,
 			     SND_SOC_NOPM, 0, 0),
 
-	/* Analog mic -> ADC bring-up (full sequence) plus the 26 MHz DCXO. */
+	/* Uplink supplies */
+	SND_SOC_DAPM_SUPPLY_S("UL GPIO", MT6369_SEQ_GPIO, SND_SOC_NOPM, 0, 0,
+			      mt_ul_gpio_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("ADC_CLKGEN", MT6369_SEQ_ADC_CLKGEN,
+			      SND_SOC_NOPM, 0, 0, mt_adc_clk_gen_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS 0", MT6369_SEQ_MIC_BIAS,
+			      MT6369_AUDENC_ANA_CON17, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_ADC", MT6369_SEQ_AUD_TOP,
+			      MT6369_AUDIO_TOP_CON0, 5, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_ADDA6_ADC", MT6369_SEQ_AUD_TOP,
+			      MT6369_AUDIO_TOP_CON0, 4, 1, NULL, 0),
+
+	/* Analog mic -> ADC bring-up (full sequence) */
 	SND_SOC_DAPM_ADC_E("Mic ADC", NULL, SND_SOC_NOPM, 0, 0, mt_mic_event,
 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
@@ -735,9 +864,24 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 
 static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 	{"DACL", NULL, "AIF_RX"},
-	{"DACL", NULL, "DL GPIO"},
-	{"DACL", NULL, "DL SDM"},
 	{"DACL", NULL, "DCXO"},
+	{"DACL", NULL, "AUDGLB"},
+	{"DACL", NULL, "DL GPIO"},
+	{"DACL", NULL, "CLKSQ"},
+	{"DACL", NULL, "AUDNCP_CK"},
+	{"DACL", NULL, "ZCD13M_CK"},
+	{"DACL", NULL, "AUDIF_CK"},
+	{"DACL", NULL, "AUD_CK"},
+	{"DACL", NULL, "AUDIO_TOP_AFE"},
+	{"DACL", NULL, "AUDIO_TOP_PWR"},
+	{"DACL", NULL, "AUDIO_TOP_DAC"},
+	{"DACL", NULL, "AUDIO_TOP_RST"},
+	{"DACL", NULL, "SDM_FIFO_CLK"},
+	{"DACL", NULL, "DL SDM"},
+	{"DACL", NULL, "NCP"},
+	{"DACL", NULL, "AFE_ON"},
+	{"DACL", NULL, "DL SRC"},
+	{"DACL", NULL, "DL Power"},
 	{"RCV", NULL, "DACL"},
 	{"Receiver", NULL, "RCV"},
 
@@ -752,6 +896,19 @@ static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 	/* capture: mic -> ADC -> MTKAIF TX -> AFE */
 	{"Mic ADC", NULL, "AIN0"},
 	{"Mic ADC", NULL, "DCXO"},
+	{"Mic ADC", NULL, "AUDGLB"},
+	{"Mic ADC", NULL, "UL GPIO"},
+	{"Mic ADC", NULL, "CLKSQ"},
+	{"Mic ADC", NULL, "ADC_CLKGEN"},
+	{"Mic ADC", NULL, "AUDIF_CK"},
+	{"Mic ADC", NULL, "AUD_CK"},
+	{"Mic ADC", NULL, "AUDIO_TOP_AFE"},
+	{"Mic ADC", NULL, "AUDIO_TOP_PWR"},
+	{"Mic ADC", NULL, "AUDIO_TOP_ADC"},
+	{"Mic ADC", NULL, "AUDIO_TOP_ADDA6_ADC"},
+	{"Mic ADC", NULL, "AUDIO_TOP_RST"},
+	{"Mic ADC", NULL, "AFE_ON"},
+	{"AIN0", NULL, "MIC BIAS 0"},
 	{"AIF_TX", NULL, "Mic ADC"},
 };
 
@@ -896,60 +1053,24 @@ static const struct snd_soc_component_driver mt6369_soc_component_driver = {
 };
 
 /*
- * Codec downlink-enable preamble. Stock emits this on every playback (via the
- * AFE's codec DL ops), and crucially only after the AFE back end is already
- * running: the AFE DL memif is enabled, AFE_ON is set and the MTKAIF RX link
- * is clocking data. It gates the codec audio clock on (AUDENC_ANA_CON12
- * bit0), pulses AUD_TOP_CKPDN_CON0 and resets the codec DL datapath with an
- * AUDIO_TOP_CON0 b0->30 pulse, then re-asserts the DL enable bits. The
- * AUDIO_TOP_CON0 reset only latches correctly against a live MTKAIF link, so
- * this must run at stream START (after the AFE back end is up), not from a
- * codec DAPM supply which powers earlier. Captured from a stock
- * earpiece-playback regmap trace.
+ * Restart the downlink datapath. DAPM has powered it before, but the reset only
+ * latches correctly against a live MTKAIF link, so this must run at stream
+ * START, after the AFE back end is up. This is atomic context, so it only does
+ * quick register writes.
  */
 static void mt6369_dl_enable(struct mt6369_priv *priv)
 {
 	struct regmap *r = priv->regmap;
 
-	/*
-	 * Downlink datapath preamble: re-assert the MTKAIF/audio clock gate and
-	 * pulse the DL datapath reset so it latches against the live MTKAIF link.
-	 * This must run at stream START (after the AFE back end is up), hence from
-	 * the codec DAI .trigger rather than a DAPM supply. It runs in atomic
-	 * context, so it only does quick register writes (no settling delays); the
-	 * receiver analog stage, which needs the delays, is brought up in process
-	 * context by mt_rcv_event.
-	 */
-	regmap_update_bits(r, MT6369_AUDENC_ANA_CON12, 0x1, 0x1);
-	regmap_write(r, MT6369_AUD_TOP_CKPDN_CON0, 0x2);
-	regmap_write(r, MT6369_AUD_TOP_CKPDN_CON0, 0x0);
-
-	if (!priv->ul_active) {
-		/*
-		 * Playback only: reset the datapath and leave the audio-top
-		 * clock gate at 0x30.
-		 */
-		regmap_write(r, MT6369_AUDIO_TOP_CON0, 0xb0);
-		regmap_write(r, MT6369_AUDIO_TOP_CON0, 0x30);
-		regmap_write(r, MT6369_AFE_UL_DL_CON0, 0x1);
-		regmap_write(r, MT6369_AFE_DL_SRC2_CON0, 0x1);
-		return;
-	}
-
-	/*
-	 * Full duplex: a capture is already running. AUDIO_TOP_CON0 is the
-	 * shared audio-top clock gate; the capture left it at 0x40 (downlink
-	 * clock gated), which silences playback. Stock runs full duplex with it
-	 * at 0x00 (both clocks on) and AUD_TOP_CKPDN_CON0 at 0x00, so pulse the
-	 * datapath reset and settle on those shared values, then re-latch the
-	 * uplink SRC that the reset tore down. The downlink SRC and the uplink
-	 * SRC share this one sequence.
-	 */
-	regmap_write(r, MT6369_AUDIO_TOP_CON0, 0x80);
-	regmap_write(r, MT6369_AUDIO_TOP_CON0, 0x00);
+	regmap_update_bits(r, MT6369_AUD_TOP_CKPDN_CON0, 0x2, 0x2);
+	regmap_update_bits(r, MT6369_AUD_TOP_CKPDN_CON0, 0x2, 0x0);
+	regmap_update_bits(r, MT6369_AUDIO_TOP_CON0, 0x80, 0x80);
+	regmap_update_bits(r, MT6369_AUDIO_TOP_CON0, 0x80, 0x0);
 	regmap_write(r, MT6369_AFE_UL_DL_CON0, 0x1);
 	regmap_write(r, MT6369_AFE_DL_SRC2_CON0, 0x1);
-	regmap_write(r, MT6369_AFE_UL_SRC_CON1, 0x1);
+	/* The reset tears the SRC of a running capture down */
+	if (priv->ul_active)
+		regmap_write(r, MT6369_AFE_UL_SRC_CON1, 0x1);
 }
 
 static int mt6369_codec_dai_trigger(struct snd_pcm_substream *substream,
@@ -964,18 +1085,7 @@ static int mt6369_codec_dai_trigger(struct snd_pcm_substream *substream,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		priv->dl_active = true;
 		mt6369_dl_enable(priv);
-		break;
-	case SNDRV_PCM_TRIGGER_STOP:
-	case SNDRV_PCM_TRIGGER_SUSPEND:
-	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		/*
-		 * Clear the downlink marker so a later capture-only stream uses
-		 * the capture-only clock value again. A capture running now is
-		 * unaffected: the shared clock stays on.
-		 */
-		priv->dl_active = false;
 		break;
 	default:
 		break;

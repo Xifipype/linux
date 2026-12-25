@@ -56,8 +56,10 @@
 #define MT6369_AFE_ADDA_MTKAIF_CFG1		0x23bd
 #define MT6369_AFE_AUD_PAD_TOP		0x23d3
 
-/* MTKAIF RX phase calibration: bit7 = cal enable, bits[6:0] = phase. */
+/* Clock gates of the audio block */
 #define MT6369_AUD_TOP_CKPDN_CON0		0x230c
+
+/* MTKAIF RX phase calibration: bit7 = cal enable, bits[6:0] = phase. */
 #define MT6369_AUDIO_DIG_CFG0		0x23d0
 #define MT6369_AUDIO_DIG_CFG1		0x23d1
 #define MT6369_AUDIO_DIG_CFG2		0x23d2
@@ -66,28 +68,30 @@
 #define MT6369_AFE_DL_NLE_CFG		0x23d7
 
 /* Audio microphone bias / encoder digital config (init only for now) */
-#define MT6369_AUDENC_ANA_CON0		0x2508	/* PGA L (mic preamp) */
-#define MT6369_AUDENC_ANA_CON1		0x2509	/* ADC L */
-#define MT6369_AUDENC_ANA_CON2		0x250a	/* PGA R (mic preamp) */
-#define MT6369_AUDENC_ANA_CON3		0x250b	/* ADC R */
-#define MT6369_AUDENC_ANA_CON12		0x2514
-#define MT6369_AUDENC_ANA_CON19		0x251b	/* ADC bias/reference (static) */
-#define MT6369_AUDENC_ANA_CON21		0x251d	/* ADC bias/reference (static) */
-#define MT6369_AUDENC_ANA_CON23		0x251f
+#define MT6369_AUDENC_ANA_CON(n)	(0x2508 + (n))
+#define MT6369_AUDENC_ANA_CON0		MT6369_AUDENC_ANA_CON(0)	/* PGA L (mic preamp) */
+#define MT6369_AUDENC_ANA_CON1		MT6369_AUDENC_ANA_CON(1)	/* ADC L, gain of PGA L */
+#define MT6369_AUDENC_ANA_CON2		MT6369_AUDENC_ANA_CON(2)	/* PGA R (mic preamp) */
+#define MT6369_AUDENC_ANA_CON3		MT6369_AUDENC_ANA_CON(3)	/* ADC R, gain of PGA R */
+#define MT6369_AUDENC_ANA_CON10		MT6369_AUDENC_ANA_CON(10)	/* tuning of ADC L */
+#define MT6369_AUDENC_ANA_CON11		MT6369_AUDENC_ANA_CON(11)	/* tuning of ADC R */
+#define MT6369_AUDENC_ANA_CON12		MT6369_AUDENC_ANA_CON(12)
+#define MT6369_AUDENC_ANA_CON17		MT6369_AUDENC_ANA_CON(17)	/* MIC bias 0 */
+#define MT6369_AUDENC_ANA_CON18		MT6369_AUDENC_ANA_CON(18)	/* MIC bias 0 */
+#define MT6369_AUDENC_ANA_CON19		MT6369_AUDENC_ANA_CON(19)	/* MIC bias 1 */
+#define MT6369_AUDENC_ANA_CON20		MT6369_AUDENC_ANA_CON(20)	/* MIC bias 1 */
+#define MT6369_AUDENC_ANA_CON21		MT6369_AUDENC_ANA_CON(21)	/* accessory detection */
+#define MT6369_AUDENC_ANA_CON23		MT6369_AUDENC_ANA_CON(23)
 
 /*
  * Uplink (capture) path registers, RE from the stock capture ftrace:
- * the analog mic preamp + ADC above, the MIC bias, and the AFE uplink SRC
+ * the analog mic preamp + ADC and the MIC bias above, and the AFE uplink SRC
  * digital block that feeds the MTKAIF TX link back to the SoC AFE.
  */
-#define MT6369_AUDENC_ANA_CON17		0x2519	/* MIC bias 0 */
-#define MT6369_AUDENC_ANA_CON18		0x251a	/* MIC bias 1 */
 #define MT6369_AFE_UL_DL_CON0		0x2388	/* UL + DL top enable */
 #define MT6369_AFE_DL_SRC2_CON0		0x2389	/* downlink SRC enable */
 #define MT6369_AFE_UL_SRC_CON1		0x238b	/* uplink SRC config */
 #define MT6369_AUDIO_TOP_CON0		0x238f	/* audio-top clock gate (UL/DL shared) */
-#define MT6369_AUD_TOP_CKSEL		0x00d1	/* audio top clock select */
-#define MT6369_AUD_TOP_CKPDN		0x00d2	/* audio top clock power-down */
 
 /*
  * Negative charge pump / clock divider for the class-AB output amplifiers.
