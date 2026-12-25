@@ -44,7 +44,7 @@
  * the skin temperature or the resistance of the cable is not known, or when
  * VBUS cannot be connected to ground.
  */
-#define PPS_IBUS_MAX_UA		2500000
+#define PPS_IBUS_MAX_UA		3000000
 #define PPS_IBUS_SAFE_UA	2500000
 #define PPS_IBUS_TOLERANCE_UA	300000
 
