@@ -289,6 +289,7 @@ static void __ssusb_mode_sw_work(struct work_struct *work)
 		mtu->g.speed = USB_SPEED_UNKNOWN;
 		mtu->connected = 0;
 		spin_unlock_irqrestore(&mtu->lock, flags);
+		pm_relax(ssusb->dev);
 		pm_runtime_put(ssusb->dev);
 		return;
 	}
@@ -304,6 +305,8 @@ static void __ssusb_mode_sw_work(struct work_struct *work)
 		/* a partner is back after a disconnect in device mode */
 		if (desired_role == USB_ROLE_DEVICE && !mtu->is_active) {
 			pm_runtime_get_sync(ssusb->dev);
+			/* a connected gadget cannot suspend: do not try */
+			pm_stay_awake(ssusb->dev);
 			mtu3_start(mtu);
 			pm_runtime_put(ssusb->dev);
 		}
@@ -318,6 +321,7 @@ static void __ssusb_mode_sw_work(struct work_struct *work)
 	case USB_ROLE_HOST:
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
 		mtu3_stop(mtu);
+		pm_relax(ssusb->dev);
 		/* switch_port_to_host() enables VBUS before populating xHCI */
 		switch_port_to_host(ssusb);
 		ssusb->is_host = true;
@@ -327,6 +331,7 @@ static void __ssusb_mode_sw_work(struct work_struct *work)
 		ssusb->is_host = false;
 		ssusb_set_vbus(otg_sx, 0);
 		switch_port_to_device(ssusb);
+		pm_stay_awake(ssusb->dev);
 		mtu3_start(mtu);
 		break;
 	case USB_ROLE_NONE:
