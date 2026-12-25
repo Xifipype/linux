@@ -340,6 +340,24 @@ epd8820_get_idle_mode(struct drm_panel *panel)
 	return &epd8820_modes[EPD8820_60HZ].mode;
 }
 
+static int epd8820_check(struct drm_panel *panel)
+{
+	struct epd8820 *ctx = to_epd8820(panel);
+	u8 val;
+	int ret;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->enabled)
+		return 1;
+
+	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &val);
+	if (ret)
+		return ret;
+
+	/* Booster and display on, out of sleep, normal mode */
+	return val == 0x9c ? 0 : -EIO;
+}
+
 static const struct drm_panel_funcs epd8820_panel_funcs = {
 	.prepare = epd8820_prepare,
 	.enable = epd8820_enable,
@@ -348,6 +366,7 @@ static const struct drm_panel_funcs epd8820_panel_funcs = {
 	.get_modes = epd8820_get_modes,
 	.set_mode = epd8820_set_mode,
 	.get_idle_mode = epd8820_get_idle_mode,
+	.check = epd8820_check,
 };
 
 static int epd8820_bl_update_status(struct backlight_device *bl)

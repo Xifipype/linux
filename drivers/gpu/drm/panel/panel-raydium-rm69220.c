@@ -30,6 +30,9 @@
 #define RM69220_MAX_BRIGHTNESS	2200
 #define RM69220_MIN_IDLE_BRIGHTNESS 1397
 
+/* Booster and display on, out of sleep, normal mode */
+#define RM69220_POWER_MODE	0x9c
+
 /* Refresh rate register on page 0, the value depends on the panel vendor */
 #define RM69220_RATE		0x2f
 
@@ -52,6 +55,7 @@ struct rm69220_variant {
 	unsigned int display_off_ms;
 	unsigned int sleep_in_ms;
 	unsigned int standby_ms;
+	bool check;
 };
 
 struct rm69220 {
@@ -187,6 +191,7 @@ static const struct rm69220_variant rm69220_boe_variant = {
 	.hs_rate = 885000000,
 	.display_off_ms = 16,
 	.standby_ms = 100,
+	.check = true,
 };
 
 static const struct rm69220_variant rm69220_vxn_variant = {
@@ -411,6 +416,30 @@ rm69220_get_idle_mode(struct drm_panel *panel)
 	return &to_rm69220(panel)->variant->modes[RM69220_60HZ].mode;
 }
 
+static int rm69220_check(struct drm_panel *panel)
+{
+	struct rm69220 *ctx = to_rm69220(panel);
+	u8 val;
+	int ret;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->enabled || !ctx->variant->check)
+		return 1;
+
+	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &val);
+	if (ret)
+		return ret;
+	if (val != RM69220_POWER_MODE)
+		return -EIO;
+
+	/* Set to 1 by the init sequence, back to its default after a reset */
+	ret = mipi_dsi_dcs_read(ctx->dsi, 0xfa, &val, sizeof(val));
+	if (ret < 0)
+		return ret;
+
+	return ret && val == 0x01 ? 0 : -EIO;
+}
+
 static const struct drm_panel_funcs rm69220_panel_funcs = {
 	.prepare = rm69220_prepare,
 	.enable = rm69220_enable,
@@ -419,6 +448,7 @@ static const struct drm_panel_funcs rm69220_panel_funcs = {
 	.get_modes = rm69220_get_modes,
 	.set_mode = rm69220_set_mode,
 	.get_idle_mode = rm69220_get_idle_mode,
+	.check = rm69220_check,
 };
 
 static int rm69220_bl_update_status(struct backlight_device *bl)
