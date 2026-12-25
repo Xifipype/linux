@@ -133,24 +133,6 @@ static bool mt6375_gauge_is_charging(struct mt6375_gauge_data *ddata)
 	return val.intval != 0;
 }
 
-/* The battery is charging, full or idle as the charger feeding it says */
-static int mt6375_gauge_get_status(struct mt6375_gauge_data *ddata, int *status)
-{
-	union power_supply_propval val;
-
-	if (!mt6375_gauge_is_charging(ddata)) {
-		*status = POWER_SUPPLY_STATUS_DISCHARGING;
-		return 0;
-	}
-
-	if (power_supply_get_property(ddata->chg_psy, POWER_SUPPLY_PROP_STATUS,
-				      &val))
-		*status = POWER_SUPPLY_STATUS_UNKNOWN;
-	else
-		*status = val.intval;
-	return 0;
-}
-
 /* Battery temperature in tenths of a degree Celsius, from the NTC thermal zone */
 static int mt6375_gauge_get_temp(struct mt6375_gauge_data *ddata, int *temp)
 {
@@ -434,6 +416,31 @@ static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 	}
 
 	*cap = clamp(soc, 0, 100);
+	return 0;
+}
+
+/*
+ * The battery is charging, full or idle as the charger feeding it says. That
+ * charger is offline while a charge pump does its work, the current shows it.
+ */
+static int mt6375_gauge_get_status(struct mt6375_gauge_data *ddata, int *status)
+{
+	union power_supply_propval val;
+	int ua;
+
+	if (!mt6375_gauge_is_charging(ddata)) {
+		*status = POWER_SUPPLY_STATUS_DISCHARGING;
+		if (!mt6375_gauge_get_current(ddata, &ua) &&
+		    ua > MT6375_GAUGE_REST_UA)
+			*status = POWER_SUPPLY_STATUS_CHARGING;
+		return 0;
+	}
+
+	if (power_supply_get_property(ddata->chg_psy, POWER_SUPPLY_PROP_STATUS,
+				      &val))
+		*status = POWER_SUPPLY_STATUS_UNKNOWN;
+	else
+		*status = val.intval;
 	return 0;
 }
 
