@@ -28,9 +28,13 @@
 
 /* Cap at 2200/4095 (normal SDR max) to prevent AMOLED HBM/HDR overdrive */
 #define RM69220_MAX_BRIGHTNESS	2200
+#define RM69220_MIN_IDLE_BRIGHTNESS 1397
 
 /* Refresh rate register on page 0, the value depends on the panel vendor */
 #define RM69220_RATE		0x2f
+
+/* Index of the 60 Hz mode of all variants */
+#define RM69220_60HZ		2
 
 struct rm69220_mode {
 	struct drm_display_mode mode;
@@ -60,7 +64,7 @@ struct rm69220 {
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *vci_gpio;
 	const struct rm69220_variant *variant;
-	struct mutex lock;	/* protects enabled against backlight updates */
+	struct mutex lock;	/* protects enabled against updates while it runs */
 	bool enabled;
 	bool powered;
 };
@@ -215,21 +219,29 @@ static void rm69220_write_table(struct mipi_dsi_multi_context *dsi_ctx,
 	}
 }
 
-static const struct rm69220_mode *rm69220_current_mode(struct rm69220 *ctx)
+static const struct rm69220_mode *
+rm69220_find_mode(struct rm69220 *ctx, const struct drm_display_mode *mode)
 {
 	const struct rm69220_variant *variant = ctx->variant;
-	struct drm_connector_state *state;
 	unsigned int i;
+
+	for (i = 0; i < variant->num_modes; i++)
+		if (drm_mode_match(mode, &variant->modes[i].mode,
+				   DRM_MODE_MATCH_TIMINGS))
+			return &variant->modes[i];
+
+	return &variant->modes[0];
+}
+
+static const struct rm69220_mode *rm69220_current_mode(struct rm69220 *ctx)
+{
+	struct drm_connector_state *state;
 
 	state = ctx->connector ? ctx->connector->state : NULL;
 	if (state && state->crtc)
-		for (i = 0; i < variant->num_modes; i++)
-			if (drm_mode_match(&state->crtc->state->mode,
-					   &variant->modes[i].mode,
-					   DRM_MODE_MATCH_TIMINGS))
-				return &variant->modes[i];
+		return rm69220_find_mode(ctx, &state->crtc->state->mode);
 
-	return &variant->modes[0];
+	return &ctx->variant->modes[0];
 }
 
 static void rm69220_power_off(struct rm69220 *ctx)
@@ -372,12 +384,41 @@ static int rm69220_get_modes(struct drm_panel *panel,
 	return variant->num_modes;
 }
 
+static int rm69220_set_mode(struct drm_panel *panel,
+			    const struct drm_display_mode *mode)
+{
+	struct rm69220 *ctx = to_rm69220(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u8 rate = rm69220_find_mode(ctx, mode)->rate;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->enabled)
+		return -EINVAL;
+
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, RM69220_RATE, rate);
+
+	return dsi_ctx.accum_err;
+}
+
+static const struct drm_display_mode *
+rm69220_get_idle_mode(struct drm_panel *panel)
+{
+	/* A dark picture changes visibly with the refresh rate */
+	if (backlight_get_brightness(panel->backlight) < RM69220_MIN_IDLE_BRIGHTNESS)
+		return NULL;
+
+	return &to_rm69220(panel)->variant->modes[RM69220_60HZ].mode;
+}
+
 static const struct drm_panel_funcs rm69220_panel_funcs = {
 	.prepare = rm69220_prepare,
 	.enable = rm69220_enable,
 	.disable = rm69220_disable,
 	.unprepare = rm69220_unprepare,
 	.get_modes = rm69220_get_modes,
+	.set_mode = rm69220_set_mode,
+	.get_idle_mode = rm69220_get_idle_mode,
 };
 
 static int rm69220_bl_update_status(struct backlight_device *bl)

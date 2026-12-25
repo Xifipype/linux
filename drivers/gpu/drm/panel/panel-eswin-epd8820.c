@@ -25,6 +25,7 @@
 #include <video/mipi_display.h>
 
 #define EPD8820_MAX_BRIGHTNESS	4095
+#define EPD8820_MIN_IDLE_BRIGHTNESS 1397
 
 #define EPD8820_RATE		0x86
 #define EPD8820_PPS		0xa3
@@ -38,7 +39,7 @@ struct epd8820 {
 	struct gpio_desc *vddi_gpio;
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *vci_gpio;
-	struct mutex lock;	/* protects enabled against backlight updates */
+	struct mutex lock;	/* protects enabled against updates while it runs */
 	bool enabled;
 	bool powered;
 };
@@ -67,6 +68,8 @@ struct epd8820_mode {
 }
 
 /* 120, 90 and 60 Hz, the first mode is the preferred one */
+#define EPD8820_60HZ		2
+
 static const struct epd8820_mode epd8820_modes[] = {
 	EPD8820_MODE(2464, 2465, 2520, 0x10),
 	EPD8820_MODE(3304, 3305, 3360, 0x11),
@@ -78,18 +81,26 @@ static inline struct epd8820 *to_epd8820(struct drm_panel *panel)
 	return container_of(panel, struct epd8820, panel);
 }
 
+static const struct epd8820_mode *
+epd8820_find_mode(const struct drm_display_mode *mode)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(epd8820_modes); i++)
+		if (drm_mode_match(mode, &epd8820_modes[i].mode,
+				   DRM_MODE_MATCH_TIMINGS))
+			return &epd8820_modes[i];
+
+	return &epd8820_modes[0];
+}
+
 static const struct epd8820_mode *epd8820_current_mode(struct epd8820 *ctx)
 {
 	struct drm_connector_state *state;
-	unsigned int i;
 
 	state = ctx->connector ? ctx->connector->state : NULL;
 	if (state && state->crtc)
-		for (i = 0; i < ARRAY_SIZE(epd8820_modes); i++)
-			if (drm_mode_match(&state->crtc->state->mode,
-					   &epd8820_modes[i].mode,
-					   DRM_MODE_MATCH_TIMINGS))
-				return &epd8820_modes[i];
+		return epd8820_find_mode(&state->crtc->state->mode);
 
 	return &epd8820_modes[0];
 }
@@ -303,12 +314,40 @@ static int epd8820_get_modes(struct drm_panel *panel,
 	return ARRAY_SIZE(epd8820_modes);
 }
 
+static int epd8820_set_mode(struct drm_panel *panel,
+			    const struct drm_display_mode *mode)
+{
+	struct epd8820 *ctx = to_epd8820(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u8 rate = epd8820_find_mode(mode)->rate;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->enabled)
+		return -EINVAL;
+
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, EPD8820_RATE, rate);
+
+	return dsi_ctx.accum_err;
+}
+
+static const struct drm_display_mode *
+epd8820_get_idle_mode(struct drm_panel *panel)
+{
+	/* A dark picture changes visibly with the refresh rate */
+	if (backlight_get_brightness(panel->backlight) < EPD8820_MIN_IDLE_BRIGHTNESS)
+		return NULL;
+
+	return &epd8820_modes[EPD8820_60HZ].mode;
+}
+
 static const struct drm_panel_funcs epd8820_panel_funcs = {
 	.prepare = epd8820_prepare,
 	.enable = epd8820_enable,
 	.disable = epd8820_disable,
 	.unprepare = epd8820_unprepare,
 	.get_modes = epd8820_get_modes,
+	.set_mode = epd8820_set_mode,
+	.get_idle_mode = epd8820_get_idle_mode,
 };
 
 static int epd8820_bl_update_status(struct backlight_device *bl)
