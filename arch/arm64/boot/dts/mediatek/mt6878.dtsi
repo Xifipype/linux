@@ -1456,9 +1456,22 @@
 
 		watchdog: watchdog@1c00a000 {
 			compatible = "mediatek,mt6878-wdt",
-				     "mediatek,mt6589-wdt";
+				     "mediatek,mt6589-wdt",
+				     "syscon", "simple-mfd";
 			reg = <0x1c00a000 0x100>;
 			#reset-cells = <1>;
+
+			/*
+			 * There is a recovery mode (2) as well, but in it the
+			 * boot loader leaves out firmware of modem and
+			 * connectivity: keep it for the Android recovery.
+			 */
+			reboot-mode {
+				compatible = "syscon-reboot-mode";
+				offset = <0x24>;
+				mask = <0xf>;
+				mode-bootloader = <0x3>;
+			};
 		};
 
 		vlpcfg: syscon@1c00c000 {
