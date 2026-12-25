@@ -61,9 +61,7 @@ SND_SOC_DAILINK_DEFS(i2s_out4,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
-static struct snd_soc_dai_link_component i2s_out4_spk_codecs[] = {
-	COMP_CODEC(NULL, "tfa9873-hifi"),
-};
+static struct snd_soc_dai_link_component i2s_out4_spk_codec;
 
 /*
  * MTKAIF RX phase calibration between the MT6878 AFE and the MT6369 codec.
@@ -202,6 +200,16 @@ static int mt6878_i2s_out4_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	return 0;
 }
 
+/*
+ * There is no active speaker protection. Allow only the lowest steps of the
+ * amplifier: the TFA9873 stays 6 dB below the gain that the vendor uses together
+ * with a protection algorithm.
+ */
+static int mt6878_i2s_out4_init(struct snd_soc_pcm_runtime *rtd)
+{
+	return snd_soc_limit_volume(rtd->card, "Speaker Playback Volume", 3);
+}
+
 static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 	/* front end */
 	{
@@ -294,7 +302,8 @@ static struct snd_soc_card mt6878_mt6369_card = {
 static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6878_mt6369_card;
-	struct device_node *platform_node, *codec_node, *spk_codec_node;
+	struct device_node *platform_node, *codec_node;
+	struct of_phandle_args spk_args = {};
 	struct snd_soc_dai_link *dai_link;
 	int ret, i, num_amps;
 
@@ -328,17 +337,29 @@ static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 		dai_link->codecs->of_node = codec_node;
 	}
 
-	spk_codec_node = of_parse_phandle(pdev->dev.of_node,
-					  "mediatek,speaker-codec", 0);
-	if (spk_codec_node) {
-		i2s_out4_spk_codecs[0].name = NULL;
-		i2s_out4_spk_codecs[0].of_node = spk_codec_node;
-		i2s_out4_spk_codecs[0].dai_name = "tfa9873-hifi";
+	/* Boards list every amplifier they may carry, only one of them probes */
+	ret = 0;
+	for (i = 0; ; i++) {
+		spk_args.np = of_parse_phandle(pdev->dev.of_node,
+					       "mediatek,speaker-codec", i);
+		if (!spk_args.np)
+			break;
+		ret = snd_soc_get_dlc(&spk_args, &i2s_out4_spk_codec);
+		if (!ret)
+			break;
+		of_node_put(spk_args.np);
+	}
+	if (ret) {
+		ret = dev_err_probe(&pdev->dev, ret, "no speaker amplifier\n");
+		goto put_codec_node;
+	}
+	if (spk_args.np) {
 		for_each_card_prelinks(card, i, dai_link) {
 			if (strcmp(dai_link->name, "I2SOUT4 BE"))
 				continue;
-			dai_link->codecs = i2s_out4_spk_codecs;
-			dai_link->num_codecs = ARRAY_SIZE(i2s_out4_spk_codecs);
+			dai_link->codecs = &i2s_out4_spk_codec;
+			dai_link->num_codecs = 1;
+			dai_link->init = mt6878_i2s_out4_init;
 		}
 	}
 
@@ -362,7 +383,8 @@ static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 
 	for (i = 0; i < num_amps; i++)
 		of_node_put(mt6878_mt6369_spk_amps[i].dlc.of_node);
-	of_node_put(spk_codec_node);
+	of_node_put(spk_args.np);
+put_codec_node:
 	of_node_put(codec_node);
 put_platform_node:
 	of_node_put(platform_node);
