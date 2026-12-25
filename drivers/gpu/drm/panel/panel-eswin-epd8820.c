@@ -24,6 +24,8 @@
 
 #include <video/mipi_display.h>
 
+#include "panel-hbm.h"
+
 /*
  * 750 nits. The panel takes levels up to 4095, but the ones above this are
  * meant for a short time in sunlight, and the last one for small highlights.
@@ -39,6 +41,7 @@ struct epd8820 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
+	struct panel_hbm hbm;
 	struct drm_connector *connector;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *vddi_gpio;
@@ -157,7 +160,7 @@ static void epd8820_write_brightness(struct epd8820 *ctx,
 				     struct mipi_dsi_multi_context *dsi_ctx)
 {
 	static const u16 low_power_brightness[] = { 0x003, 0xb2e, 0xfff };
-	u16 level = backlight_get_brightness(ctx->panel.backlight);
+	u16 level = panel_hbm_brightness(&ctx->hbm);
 
 	if (ctx->low_power) {
 		if (level)
@@ -523,6 +526,11 @@ static int epd8820_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->panel.backlight))
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "Failed to register backlight\n");
+
+	ret = devm_panel_hbm_init(dev, &ctx->hbm, ctx->panel.backlight);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to set up the high brightness mode\n");
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;

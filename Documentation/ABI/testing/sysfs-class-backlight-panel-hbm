@@ -1,0 +1,12 @@
+What:		/sys/class/backlight/<backlight>/high_brightness
+Date:		January 2027
+KernelVersion:	7.3
+Description:
+		Level for the high brightness mode of an OLED panel, which makes
+		it readable in sunlight, or 0 to disable it (default).
+
+		It is used instead of max_brightness while the brightness is at
+		max_brightness. The driver goes back to max_brightness when the
+		time for which the panel may be that bright is used up, and
+		to less when the thermal framework asks for it. Writing a level
+		fails with ENODEV if no thermal zone cools the panel.

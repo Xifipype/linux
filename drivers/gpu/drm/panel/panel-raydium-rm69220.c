@@ -26,6 +26,8 @@
 
 #include <video/mipi_display.h>
 
+#include "panel-hbm.h"
+
 /* Cap at 2200/4095 (normal SDR max) to prevent AMOLED HBM/HDR overdrive */
 #define RM69220_MAX_BRIGHTNESS	2200
 #define RM69220_MIN_IDLE_BRIGHTNESS 1397
@@ -64,6 +66,7 @@ struct rm69220 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
+	struct panel_hbm hbm;
 	struct drm_connector *connector;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *vddi_gpio;
@@ -298,7 +301,7 @@ static void rm69220_power_on(struct rm69220 *ctx,
 /* The low power mode has a scale of its own: 5, 30 and 60 nits */
 static u16 rm69220_brightness(struct rm69220 *ctx)
 {
-	u16 level = backlight_get_brightness(ctx->panel.backlight);
+	u16 level = panel_hbm_brightness(&ctx->hbm);
 
 	if (!ctx->low_power || !level)
 		return level;
@@ -612,6 +615,11 @@ static int rm69220_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->panel.backlight))
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "Failed to register backlight\n");
+
+	ret = devm_panel_hbm_init(dev, &ctx->hbm, ctx->panel.backlight);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to set up the high brightness mode\n");
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
