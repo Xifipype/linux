@@ -1296,7 +1296,10 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 	else
 		orientation = TYPEC_ORIENTATION_REVERSE;
 
-	if (port->typec_caps.data == TYPEC_PORT_DRD) {
+	if (state == TYPEC_MODE_AUDIO) {
+		/* The data lines carry the audio signals */
+		usb_role = USB_ROLE_NONE;
+	} else if (port->typec_caps.data == TYPEC_PORT_DRD) {
 		if (data == TYPEC_HOST)
 			usb_role = USB_ROLE_HOST;
 		else
