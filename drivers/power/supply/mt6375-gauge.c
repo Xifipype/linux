@@ -83,8 +83,22 @@
 /* How long the cell has to rest before its voltage has relaxed to the OCV */
 #define MT6375_GAUGE_RELAX_MS		60000
 
+/*
+ * The real capacity of the battery follows from the charge between two rests
+ * that are this many percent apart. Ignore results below half of the design
+ * capacity or this many percent above it.
+ */
+#define MT6375_GAUGE_LEARN_SPAN		50
+#define MT6375_GAUGE_LEARN_MAX		110
+
 /* Thermal zone of the battery NTC thermistor */
 #define MT6375_GAUGE_TZ_NAME		"battery-thermal"
+
+/* State of charge and coulomb counter of a battery at rest */
+struct mt6375_gauge_rest {
+	int soc;
+	s64 charge_uah;
+};
 
 struct mt6375_gauge_data {
 	struct device *dev;
@@ -109,6 +123,10 @@ struct mt6375_gauge_data {
 	s64 anchor_charge_uah;
 	/* When the current last dropped below MT6375_GAUGE_REST_UA, or 0 */
 	unsigned long rest_since;
+	/* Emptiest and fullest rest since the capacity was last learned */
+	struct mt6375_gauge_rest lo, hi;
+	bool rested;
+	int full_uah;		/* learned, or 0 */
 	/* Protects the tracker, which every reader of the capacity moves on */
 	struct mutex soc_lock;
 
@@ -373,10 +391,41 @@ static int mt6375_gauge_get_pwron_zcv(struct mt6375_gauge_data *ddata, int *uV)
 	return 0;
 }
 
+/* The battery has rested: find out how much charge it still takes */
+static void mt6375_gauge_learn_full(struct mt6375_gauge_data *ddata, int soc,
+				    s64 charge_uah)
+{
+	int design_uah = ddata->info->charge_full_design_uah;
+	struct mt6375_gauge_rest now = { .soc = soc, .charge_uah = charge_uah };
+	s64 full_uah;
+
+	if (!ddata->rested || soc <= ddata->lo.soc)
+		ddata->lo = now;
+	if (!ddata->rested || soc >= ddata->hi.soc)
+		ddata->hi = now;
+	ddata->rested = true;
+
+	if (ddata->hi.soc - ddata->lo.soc < MT6375_GAUGE_LEARN_SPAN)
+		return;
+
+	full_uah = div_s64((ddata->hi.charge_uah - ddata->lo.charge_uah) * 100,
+			   ddata->hi.soc - ddata->lo.soc);
+	ddata->lo = now;
+	ddata->hi = now;
+
+	if (full_uah * 2 < design_uah ||
+	    full_uah * 100 > (s64)design_uah * MT6375_GAUGE_LEARN_MAX) {
+		dev_dbg(ddata->dev, "Unlikely capacity of %lld uAh\n", full_uah);
+		return;
+	}
+	ddata->full_uah = min_t(s64, full_uah, design_uah);
+}
+
 static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 {
 	int ocv_soc, ibat, full_uah, soc;
 	s64 charge_uah;
+	bool relaxed;
 	int ret;
 
 	guard(mutex)(&ddata->soc_lock);
@@ -386,7 +435,7 @@ static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 		return ocv_soc;
 
 	/* Without a coulomb counter or a battery capacity, fall back to OCV. */
-	full_uah = ddata->info->charge_full_design_uah;
+	full_uah = ddata->full_uah ?: ddata->info->charge_full_design_uah;
 	if (mt6375_gauge_read_charge(ddata, &charge_uah) || full_uah <= 0) {
 		ddata->cc_anchored = false;
 		*cap = ocv_soc;
@@ -406,6 +455,12 @@ static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 	else if (!ddata->rest_since)
 		ddata->rest_since = jiffies ?: 1;
 
+	relaxed = ddata->rest_since &&
+		  time_after(jiffies, ddata->rest_since +
+			     msecs_to_jiffies(MT6375_GAUGE_RELAX_MS));
+	if (relaxed)
+		mt6375_gauge_learn_full(ddata, ocv_soc, charge_uah);
+
 	if (!ddata->cc_anchored) {
 		int zcv_uv, zcv_soc = ocv_soc;
 
@@ -419,9 +474,7 @@ static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 		ddata->anchor_charge_uah = charge_uah;
 		ddata->cc_anchored = true;
 		soc = zcv_soc;
-	} else if (ddata->rest_since &&
-		   time_after(jiffies, ddata->rest_since +
-			      msecs_to_jiffies(MT6375_GAUGE_RELAX_MS))) {
+	} else if (relaxed) {
 		ddata->anchor_soc = ocv_soc;
 		ddata->anchor_charge_uah = charge_uah;
 		soc = ocv_soc;
@@ -516,6 +569,11 @@ static int mt6375_gauge_get_property(struct power_supply *psy,
 			return ret;
 		val->intval = charge_uah;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		if (!ddata->full_uah)
+			return -ENODATA;
+		val->intval = ddata->full_uah;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		val->intval = info->charge_full_design_uah;
 		break;
@@ -577,6 +635,7 @@ static enum power_supply_property mt6375_gauge_properties[] = {
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
