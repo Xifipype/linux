@@ -873,6 +873,7 @@ config CHARGER_SC8541
 
 config CHARGER_PPS
 	tristate "USB PD PPS fast charging of the CMF Phone 2 Pro"
+	depends on DRM || !DRM
 	depends on IIO
 	depends on OF
 	depends on THERMAL

@@ -15,6 +15,7 @@
  * stricter than there, but not looser.
  */
 
+#include <drm/drm_panel.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
@@ -39,11 +40,20 @@
 #define PPS_IBUS_STEP_UA	250000
 
 /*
- * The original takes up to 3 A from the source. It lowers that by the skin
- * temperature, which is a user space policy there and does not exist here.
+ * The most that is taken from the source, and what is taken at most as long as
+ * the skin temperature or the resistance of the cable is not known, or when
+ * VBUS cannot be connected to ground.
  */
 #define PPS_IBUS_MAX_UA		2500000
+#define PPS_IBUS_SAFE_UA	2500000
 #define PPS_IBUS_TOLERANCE_UA	300000
+
+/* Measure the cable from this current on, unless the source limits it */
+#define PPS_CABLE_IBUS_MIN_UA	1000000
+#define PPS_CABLE_IBUS_GAP_UA	200000
+#define PPS_CABLE_SAMPLES	5
+/* Less than this is no cable but a wrong measurement */
+#define PPS_CABLE_MIN_MOHM	20
 
 /* Give up when VBUS is that much above twice the battery voltage */
 #define PPS_VBUS_DROP_MAX_UV	1000000
@@ -73,9 +83,7 @@
 #define PPS_TBAT_MAX		450
 #define PPS_TBAT_HYST		30
 #define PPS_TPUMP_MIN		0
-#define PPS_TPUMP_WARM		700
 #define PPS_TPUMP_MAX		750
-#define PPS_IBUS_PUMP_WARM_UA	2100000
 #define PPS_TPORT_MIN		0
 #define PPS_TPORT_COOL		450
 #define PPS_TPORT_MAX		500
@@ -104,6 +112,7 @@
 #define PPS_LOOP_MS		500
 #define PPS_IDLE_MS		10000
 #define PPS_RELEASE_MS		1000
+#define PPS_SKIN_MS		5000
 /* A PPS source falls back to 5 V when it gets no request for 10 s */
 #define PPS_KEEPALIVE_MS	4000
 /* Shorter than this without a source is a PD hard reset, not an unplug */
@@ -129,6 +138,62 @@ static const struct pps_step pps_steps[] = {
 	{ INT_MAX, 1722000 },
 };
 
+/* Highest input current up to a pump temperature */
+static const struct {
+	int temp;
+	int ibus_ua;
+} pps_pump_steps[] = {
+	{ 59, 2700000 },
+	{ 599, 3000000 },
+	{ 649, 2900000 },
+	{ 699, 2800000 },
+	{ INT_MAX, 2100000 },
+};
+
+/* Highest input current up to a cable resistance, contacts included */
+static const struct {
+	int mohm;
+	int ibus_ua;
+} pps_cable_steps[] = {
+	{ 250, 3000000 },
+	{ 300, 2500000 },
+	{ 375, 2000000 },
+	{ 500, 1500000 },
+	{ INT_MAX, 0 },
+};
+
+/*
+ * Highest battery current from a skin temperature on, and how much cooler it
+ * has to get to leave that step. The phone may get warmer with the screen off.
+ */
+struct pps_skin_step {
+	int temp;
+	int hyst;
+	int ibat_ua;
+};
+
+static const struct pps_skin_step pps_skin_steps_on[] = {
+	{ INT_MIN, 0, 6000000 },
+	{ 100, 20, 6000000 },
+	{ 150, 20, 6000000 },
+	{ 350, 20, 5000000 },
+	{ 370, 20, 3000000 },
+	{ 390, 20, 2000000 },
+	{ 410, 20, 1600000 },
+	{ 500, 50, 0 },
+};
+
+static const struct pps_skin_step pps_skin_steps_off[] = {
+	{ INT_MIN, 0, 6000000 },
+	{ 100, 20, 6000000 },
+	{ 340, 20, 5900000 },
+	{ 360, 20, 4700000 },
+	{ 390, 20, 3500000 },
+	{ 420, 30, 2200000 },
+	{ 435, 25, 1300000 },
+	{ 500, 50, 0 },
+};
+
 struct pps_charger {
 	struct device *dev;
 	struct power_supply *source;
@@ -138,7 +203,9 @@ struct pps_charger {
 	struct iio_channel *vsys;
 	struct iio_channel *vbus;
 	struct thermal_zone_device *port;
+	struct thermal_zone_device *skin;
 	struct gpio_desc *vbus_short;
+	struct drm_panel_follower panel_follower;
 	struct notifier_block psy_nb;
 	struct notifier_block pm_nb;
 	struct delayed_work work;
@@ -160,6 +227,16 @@ struct pps_charger {
 	int ibus_ua;
 	int ibus_max_ua;	/* what the source has, within our maximum */
 	int limit_ua;		/* only goes down while charging */
+
+	bool screen_on;
+	bool skin_valid;
+	int skin_step;
+	unsigned long skin_next;	/* when to read the temperature again */
+
+	int cable_noload_uv;	/* request minus VBUS without a load */
+	int cable_samples;
+	int cable_sum_mohm;
+	int cable_mohm;		/* or 0 */
 };
 
 static int pps_get(struct power_supply *psy, enum power_supply_property psp,
@@ -211,21 +288,55 @@ static int pps_get_soc_limit(struct pps_charger *pc)
 	return soc;
 }
 
-static int pps_get_port_temp(struct pps_charger *pc, int *temp)
+static int pps_get_zone_temp(struct thermal_zone_device **tz, const char *name,
+			     int *temp)
 {
 	int ret, mdeg;
 
-	if (IS_ERR_OR_NULL(pc->port))
-		pc->port = thermal_zone_get_zone_by_name("usb-port-thermal");
-	if (IS_ERR(pc->port))
-		return PTR_ERR(pc->port);
+	if (IS_ERR_OR_NULL(*tz))
+		*tz = thermal_zone_get_zone_by_name(name);
+	if (IS_ERR(*tz))
+		return PTR_ERR(*tz);
 
-	ret = thermal_zone_get_temp(pc->port, &mdeg);
+	ret = thermal_zone_get_temp(*tz, &mdeg);
 	if (ret)
 		return ret;
 	*temp = mdeg / 100;
 
 	return 0;
+}
+
+static int pps_get_port_temp(struct pps_charger *pc, int *temp)
+{
+	return pps_get_zone_temp(&pc->port, "usb-port-thermal", temp);
+}
+
+/* Highest input current for the skin temperature */
+static int pps_charger_skin_limit(struct pps_charger *pc)
+{
+	const struct pps_skin_step *steps;
+	int temp;
+
+	steps = READ_ONCE(pc->screen_on) ? pps_skin_steps_on : pps_skin_steps_off;
+
+	if (time_after_eq(jiffies, pc->skin_next)) {
+		pc->skin_next = jiffies + msecs_to_jiffies(PPS_SKIN_MS);
+		pc->skin_valid = !pps_get_zone_temp(&pc->skin, "skin-thermal", &temp);
+		if (!pc->skin_valid)
+			return PPS_IBUS_SAFE_UA;
+
+		while (pc->skin_step < ARRAY_SIZE(pps_skin_steps_on) - 1 &&
+		       temp >= steps[pc->skin_step + 1].temp)
+			pc->skin_step++;
+		while (pc->skin_step > 0 &&
+		       temp < steps[pc->skin_step].temp - steps[pc->skin_step].hyst)
+			pc->skin_step--;
+	}
+	if (!pc->skin_valid)
+		return PPS_IBUS_SAFE_UA;
+
+	/* The pump doubles the current */
+	return steps[pc->skin_step].ibat_ua / 2;
 }
 
 /*
@@ -409,7 +520,8 @@ static bool pps_charger_can_start(struct pps_charger *pc, int tport, int *vbat)
 	    pps_get(pc->source, POWER_SUPPLY_PROP_HEALTH, &health))
 		return false;
 
-	return soc < min(PPS_SOC_MAX, pps_get_soc_limit(pc) - PPS_SOC_HYST) &&
+	return pps_charger_skin_limit(pc) >= PPS_IBUS_START_UA &&
+	       soc < min(PPS_SOC_MAX, pps_get_soc_limit(pc) - PPS_SOC_HYST) &&
 	       health == POWER_SUPPLY_HEALTH_GOOD &&
 	       *vbat >= PPS_VBAT_START_MIN_UV && *vbat <= PPS_VBAT_START_MAX_UV &&
 	       tbat >= PPS_TBAT_MIN + PPS_TBAT_HYST &&
@@ -467,6 +579,15 @@ static int pps_charger_start(struct pps_charger *pc, int vbat)
 			return ret;
 	}
 
+	/* Both the source and this measurement can be some 100 mV off */
+	ret = iio_read_channel_processed(pc->vbus, &val);
+	if (ret < 0)
+		return ret;
+	pc->cable_noload_uv = pc->vbus_uv - val;
+	pc->cable_samples = 0;
+	pc->cable_sum_mohm = 0;
+	pc->cable_mohm = 0;
+
 	pc->limit_ua = pc->ibus_max_ua;
 	pc->started = jiffies;
 	pc->running = true;
@@ -480,13 +601,48 @@ static int pps_charger_limit(int vbat, int tbat, int tpump)
 {
 	const struct pps_step *step = tbat <= PPS_TBAT_COOL ? pps_steps_cool :
 							     pps_steps;
+	int i = 0;
 
 	while (vbat >= step->vbat_uv)
 		step++;
-	if (tpump >= PPS_TPUMP_WARM)
-		return min(step->ibus_ua, PPS_IBUS_PUMP_WARM_UA);
+	while (tpump > pps_pump_steps[i].temp)
+		i++;
 
-	return step->ibus_ua;
+	return min(step->ibus_ua, pps_pump_steps[i].ibus_ua);
+}
+
+/*
+ * How much more VBUS drops below the requested voltage than without a load
+ * shows the resistance of the cable, as long as the source does not limit the
+ * current. Returns the highest input current for this cable.
+ */
+static int pps_charger_cable_limit(struct pps_charger *pc, int ibus)
+{
+	int i = 0, ret, vbus, drop;
+
+	if (!pc->cable_mohm && ibus >= PPS_CABLE_IBUS_MIN_UA &&
+	    ibus <= pc->ibus_ua - PPS_CABLE_IBUS_GAP_UA) {
+		ret = iio_read_channel_processed(pc->vbus, &vbus);
+		if (ret < 0)
+			return PPS_IBUS_SAFE_UA;
+		drop = pc->vbus_uv - vbus - pc->cable_noload_uv;
+		pc->cable_sum_mohm += drop / (ibus / 1000);
+		if (++pc->cable_samples == PPS_CABLE_SAMPLES) {
+			pc->cable_mohm = pc->cable_sum_mohm / PPS_CABLE_SAMPLES;
+			dev_info(pc->dev, "cable resistance %d mOhm\n", pc->cable_mohm);
+			if (pc->cable_mohm < PPS_CABLE_MIN_MOHM) {
+				/* Not known, and do not try again */
+				pc->cable_mohm = -1;
+			}
+		}
+	}
+	if (pc->cable_mohm <= 0)
+		return PPS_IBUS_SAFE_UA;
+
+	while (pc->cable_mohm > pps_cable_steps[i].mohm)
+		i++;
+
+	return pps_cable_steps[i].ibus_ua;
 }
 
 /*
@@ -497,7 +653,7 @@ static const char *pps_charger_regulate(struct pps_charger *pc, int tport)
 {
 	int online, status, health, vbat, ibat, tbat, vbus, ibus, tpump, vsys;
 	enum power_supply_property psp = POWER_SUPPLY_PROP_VOLTAGE_NOW;
-	int cv, vbus_max, source_health, soc, soc_limit;
+	int cv, vbus_max, ibus_max, source_health, soc, soc_limit, limit;
 
 	if (pps_get(pc->source, POWER_SUPPLY_PROP_ONLINE, &online) ||
 	    online != PPS_SOURCE_PPS)
@@ -540,8 +696,8 @@ static const char *pps_charger_regulate(struct pps_charger *pc, int tport)
 		pc->blocked = true;
 		return "voltage too high";
 	}
-	if (ibus > PPS_IBUS_MAX_UA + PPS_IBUS_TOLERANCE_UA ||
-	    ibat > 2 * (PPS_IBUS_MAX_UA + PPS_IBUS_TOLERANCE_UA)) {
+	limit = max(pc->ibus_ua, PPS_IBUS_SAFE_UA) + PPS_IBUS_TOLERANCE_UA;
+	if (ibus > limit || ibat > 2 * limit) {
 		pc->blocked = true;
 		return "current too high";
 	}
@@ -571,16 +727,41 @@ static const char *pps_charger_regulate(struct pps_charger *pc, int tport)
 	 * so do not follow it back up.
 	 */
 	pc->limit_ua = min(pc->limit_ua, pps_charger_limit(vbat, tbat, tpump));
+	limit = pps_charger_cable_limit(pc, ibus);
+	if (!limit) {
+		pc->blocked = true;
+		return "cable is bad";
+	}
+	limit = min3(limit, pc->limit_ua, pps_charger_skin_limit(pc));
+	if (!limit)
+		return "phone is hot";
+	/* Everything that allows more than this has to work */
+	if (!pc->skin_valid || !pc->vbus_short)
+		limit = min(limit, PPS_IBUS_SAFE_UA);
+	/* No source has to be able to limit its current to less than 1 A */
+	ibus_max = max(limit, PPS_IBUS_START_UA);
+
 	vbus_max = min(2 * vbat + PPS_VBUS_DROP_MAX_UV - 5 * PPS_VBUS_STEP_UV,
 		       PPS_VBUS_MAX_UV);
 
-	if (vbat >= cv || ibus > pc->limit_ua || vsys >= PPS_VSYS_MAX_UV) {
+	if (pc->ibus_ua > ibus_max) {
+		/* The source reacts to this faster than the steps below */
+		pc->ibus_ua = ibus_max;
+		psp = POWER_SUPPLY_PROP_CURRENT_NOW;
+	} else if (vbat >= cv || ibus > limit || vsys >= PPS_VSYS_MAX_UV) {
+		/*
+		 * Below the lowest current limit only the voltage helps. A
+		 * source that limits the current is far below what was asked
+		 * for, so continue from the real voltage.
+		 */
+		if (ibus > limit && limit < ibus_max)
+			pc->vbus_uv = min(pc->vbus_uv, rounddown(vbus, PPS_VBUS_STEP_UV));
 		pc->vbus_uv = max(pc->vbus_uv - PPS_VBUS_STEP_UV, PPS_VBUS_MIN_UV);
-	} else if (pc->ibus_ua < pc->ibus_max_ua) {
-		pc->ibus_ua = min(pc->ibus_ua + PPS_IBUS_STEP_UA, pc->ibus_max_ua);
+	} else if (pc->ibus_ua < ibus_max) {
+		pc->ibus_ua = min(pc->ibus_ua + PPS_IBUS_STEP_UA, ibus_max);
 		psp = POWER_SUPPLY_PROP_CURRENT_NOW;
 	} else if (vbat <= cv - PPS_VBAT_GAP_UV &&
-		   ibus <= pc->limit_ua - PPS_IBUS_GAP_UA &&
+		   ibus <= limit - PPS_IBUS_GAP_UA &&
 		   vsys < PPS_VSYS_MAX_UV - PPS_VSYS_GAP_UV &&
 		   pc->vbus_uv + PPS_VBUS_STEP_UV <= vbus_max) {
 		pc->vbus_uv += PPS_VBUS_STEP_UV;
@@ -726,6 +907,29 @@ static int pps_charger_pm_notify(struct notifier_block *nb, unsigned long event,
 	return NOTIFY_OK;
 }
 
+static int pps_charger_panel_on(struct drm_panel_follower *follower)
+{
+	struct pps_charger *pc = container_of(follower, struct pps_charger,
+					      panel_follower);
+
+	WRITE_ONCE(pc->screen_on, true);
+	return 0;
+}
+
+static int pps_charger_panel_off(struct drm_panel_follower *follower)
+{
+	struct pps_charger *pc = container_of(follower, struct pps_charger,
+					      panel_follower);
+
+	WRITE_ONCE(pc->screen_on, false);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs pps_charger_panel_funcs = {
+	.panel_prepared = pps_charger_panel_on,
+	.panel_unpreparing = pps_charger_panel_off,
+};
+
 static struct power_supply *pps_charger_get_psy(struct device *dev,
 						const char *property)
 {
@@ -774,6 +978,16 @@ static int pps_charger_probe(struct platform_device *pdev)
 	pc->vbus_short = devm_gpiod_get_optional(dev, "vbus-short", GPIOD_OUT_LOW);
 	if (IS_ERR(pc->vbus_short))
 		return dev_err_probe(dev, PTR_ERR(pc->vbus_short), "no vbus-short\n");
+
+	/* Without a panel, the stricter temperatures hold all the time */
+	pc->screen_on = true;
+	pc->skin_next = jiffies;
+	if (drm_is_panel_follower(dev)) {
+		pc->panel_follower.funcs = &pps_charger_panel_funcs;
+		ret = devm_drm_panel_add_follower(dev, &pc->panel_follower);
+		if (ret)
+			return dev_err_probe(dev, ret, "no panel\n");
+	}
 
 	/* The main charger may have been left off */
 	pc->hiz = true;
