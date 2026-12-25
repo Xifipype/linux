@@ -235,6 +235,27 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 	unsigned int bit_length = width - 1;		/* valid bits - 1 */
 	unsigned int word_length = (width <= 16) ? 0x0f : 0x1f;	/* slot bits */
 	unsigned int ch_num = params_channels(params) - 1;
+	unsigned int etdm_rate, etdm_conn;
+
+	switch (rate) {
+	case 8000:
+		etdm_rate = 0;	/* ETDM_RATE_8K */
+		etdm_conn = 0;	/* ETDM_CONN_8K */
+		break;
+	case 16000:
+		etdm_rate = 2;	/* ETDM_RATE_16K */
+		etdm_conn = 4;	/* ETDM_CONN_16K */
+		break;
+	case 32000:
+		etdm_rate = 4;	/* ETDM_RATE_32K */
+		etdm_conn = 8;	/* ETDM_CONN_32K */
+		break;
+	case 48000:
+	default:
+		etdm_rate = ETDM_RATE_48K;
+		etdm_conn = ETDM_CONN_48K;
+		break;
+	}
 
 	if (i2s_priv)
 		i2s_priv->rate = rate;
@@ -265,7 +286,7 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 	regmap_update_bits(afe->regmap, ETDM_OUT4_CON4,
 			   ETDM_OUT_CON4_FS_TIMING_MASK <<
 			   ETDM_OUT_CON4_FS_TIMING_SFT,
-			   ETDM_RATE_48K << ETDM_OUT_CON4_FS_TIMING_SFT);
+			   etdm_rate << ETDM_OUT_CON4_FS_TIMING_SFT);
 	regmap_update_bits(afe->regmap, ETDM_OUT4_CON4,
 			   ETDM_OUT_CON4_CLOCK_SOURCE_MASK <<
 			   ETDM_OUT_CON4_CLOCK_SOURCE_SFT,
@@ -273,7 +294,7 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 	regmap_update_bits(afe->regmap, ETDM_OUT4_CON4,
 			   ETDM_OUT_CON4_RELATCH_EN_MASK <<
 			   ETDM_OUT_CON4_RELATCH_EN_SFT,
-			   ETDM_CONN_48K << ETDM_OUT_CON4_RELATCH_EN_SFT);
+			   etdm_conn << ETDM_OUT_CON4_RELATCH_EN_SFT);
 
 	/* CON0: format (I2S), channels, sync mode, relatch domain, word sizes */
 	regmap_update_bits(afe->regmap, ETDM_OUT4_CON0,
@@ -320,10 +341,10 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 			   BIT(ETDM_IN_CON2_CK_EN_SEL_AUTO_SFT));
 	regmap_update_bits(afe->regmap, ETDM_IN4_CON3,
 			   ETDM_IN_CON3_FS_TIMING_MASK << ETDM_IN_CON3_FS_TIMING_SFT,
-			   ETDM_RATE_48K << ETDM_IN_CON3_FS_TIMING_SFT);
+			   etdm_rate << ETDM_IN_CON3_FS_TIMING_SFT);
 	regmap_update_bits(afe->regmap, ETDM_IN4_CON4,
 			   ETDM_IN_CON4_RELATCH_EN_MASK << ETDM_IN_CON4_RELATCH_EN_SFT,
-			   ETDM_CONN_48K << ETDM_IN_CON4_RELATCH_EN_SFT);
+			   etdm_conn << ETDM_IN_CON4_RELATCH_EN_SFT);
 	regmap_update_bits(afe->regmap, ETDM_IN4_CON0,
 			   BIT(ETDM_IN_CON0_SYNC_MODE_SFT) |
 			   (ETDM_IN_CON0_FMT_MASK << ETDM_IN_CON0_FMT_SFT) |

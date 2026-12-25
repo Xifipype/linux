@@ -14,9 +14,11 @@
 #include "mt6878-afe-common.h"
 
 static const struct snd_soc_dapm_route mtk_dai_hostless_routes[] = {
-	/* modem downlink -> earpiece / speaker */
+	/* modem downlink -> earpiece / bottom loudspeaker (TFA9873) */
 	{"ADDA_DL_CH1", "PCM_1_CAP_CH1", "Hostless Speech DL"},
 	{"ADDA_DL_CH2", "PCM_1_CAP_CH1", "Hostless Speech DL"},
+	{"I2SOUT4_CH1", "PCM_1_CAP_CH1", "Hostless Speech DL"},
+	{"I2SOUT4_CH2", "PCM_1_CAP_CH1", "Hostless Speech DL"},
 	/* microphone -> modem uplink */
 	{"PCM_1_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
 	{"PCM_1_PB_CH1", "ADDA_UL_CH2", "Hostless Speech DL"},
