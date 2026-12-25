@@ -34,6 +34,7 @@ struct backlight_device;
 struct dentry;
 struct device_node;
 struct drm_connector;
+struct drm_display_mode;
 struct drm_panel_follower;
 struct drm_panel;
 struct display_timing;
@@ -137,6 +138,20 @@ struct drm_panel_funcs {
 	 */
 	int (*get_timings)(struct drm_panel *panel, unsigned int num_timings,
 			   struct display_timing *timings);
+
+	/**
+	 * @set_mode:
+	 *
+	 * Switch the running panel to another one of its modes. The host calls
+	 * this between two frames, while no pixels are sent, and continues with
+	 * the timing of the new mode. If this fails the panel has to stay in
+	 * its current mode.
+	 *
+	 * This function is optional. Without it the panel is turned off and on
+	 * again to change the mode.
+	 */
+	int (*set_mode)(struct drm_panel *panel,
+			const struct drm_display_mode *mode);
 
 	/**
 	 * @debugfs_init:
