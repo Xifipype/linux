@@ -634,6 +634,19 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config GOODIX_TEE_FP
+	tristate "Goodix fingerprint sensors behind a trusted application"
+	depends on (ARCH_MEDIATEK && KINIBI) || COMPILE_TEST
+	depends on OF && GPIOLIB && PINCTRL && REGULATOR
+	help
+	  Say Y or M here for the fingerprint sensor under the display of the
+	  Nothing CMF Phone 2 Pro. Only a trusted application of the firmware
+	  can read it. This driver switches the supply, the reset line and the
+	  SPI clock for it and reports the interrupts of the sensor.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called goodix-tee-fp.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
