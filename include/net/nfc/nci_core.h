@@ -88,6 +88,9 @@ struct nci_ops {
 
 	const struct nci_driver_ops *core_ops;
 	size_t n_core_ops;
+
+	/* CORE_RESET must not drop the configuration stored in the chip */
+	bool keep_config;
 };
 
 #define NCI_MAX_SUPPORTED_RF_INTERFACES		4
