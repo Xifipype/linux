@@ -166,6 +166,18 @@ struct drm_panel_funcs {
 	(*get_idle_mode)(struct drm_panel *panel);
 
 	/**
+	 * @check:
+	 *
+	 * Check whether the running panel still works, for example after an
+	 * electrostatic discharge. The host calls this every few seconds.
+	 * Return 0 if the panel is fine, 1 if it cannot be checked at the
+	 * moment, or a negative error code if it needs a power cycle.
+	 *
+	 * This function is optional.
+	 */
+	int (*check)(struct drm_panel *panel);
+
+	/**
 	 * @debugfs_init:
 	 *
 	 * Allows panels to create panels-specific debugfs files.

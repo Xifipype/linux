@@ -24,6 +24,7 @@
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
 #include <drm/display/drm_dsc.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
@@ -189,6 +190,9 @@
 #define DATA_0				GENMASK(23, 16)
 #define DATA_1				GENMASK(31, 24)
 
+#define MTK_DSI_CHECK_MS		2000
+#define MTK_DSI_MAX_RESETS		5
+
 #define NS_TO_CYCLE(n, c)    ((n) / (c) + (((n) % (c)) ? 1 : 0))
 
 #define MTK_DSI_HOST_IS_READ(type) \
@@ -260,6 +264,9 @@ struct mtk_dsi {
 	struct drm_display_mode mode;
 	struct videomode vm;		/* timing that is running */
 	struct delayed_work idle_work;
+	struct delayed_work check_work;
+	bool check_works;
+	unsigned int resets;
 	struct mtk_phy_timing phy_timing;
 	int refcount;
 	bool enabled;
@@ -1119,6 +1126,9 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 		 readl(dsi->regs + DSI_BUF_CON0));
 
 	dsi->enabled = true;
+	if (dsi->panel && dsi->panel->funcs->check)
+		schedule_delayed_work(&dsi->check_work,
+				      msecs_to_jiffies(MTK_DSI_CHECK_MS));
 }
 
 static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
@@ -1127,6 +1137,8 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 		return;
 
 	cancel_delayed_work_sync(&dsi->idle_work);
+	/* The work itself may be what turns the panel off */
+	cancel_delayed_work(&dsi->check_work);
 	dsi->enabled = false;
 }
 
@@ -1311,6 +1323,39 @@ static void mtk_dsi_idle_work(struct work_struct *work)
 	mode = dsi->panel->funcs->get_idle_mode(dsi->panel);
 	if (mode && drm_mode_vrefresh(mode) < drm_mode_vrefresh(&dsi->mode))
 		mtk_dsi_switch_mode(dsi, mode);
+}
+
+static void mtk_dsi_check_work(struct work_struct *work)
+{
+	struct mtk_dsi *dsi = container_of(work, struct mtk_dsi, check_work.work);
+	struct drm_device *drm = dsi->bridge.dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc *crtc;
+	int ret;
+
+	ret = dsi->panel->funcs->check(dsi->panel);
+	if (!ret) {
+		dsi->check_works = true;
+		dsi->resets = 0;
+	}
+	if (ret < 0 && (!dsi->check_works || dsi->resets >= MTK_DSI_MAX_RESETS)) {
+		drm_err(drm, "panel check fails (%d), giving up\n", ret);
+		return;
+	}
+	if (ret < 0) {
+		drm_warn(drm, "panel hangs (%d), resetting it\n", ret);
+		dsi->resets++;
+
+		DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+		crtc = dsi->connector->state->crtc;
+		if (crtc)
+			ret = drm_atomic_helper_reset_crtc(crtc, &ctx);
+		DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	}
+
+	if (dsi->enabled)
+		schedule_delayed_work(&dsi->check_work,
+				      msecs_to_jiffies(MTK_DSI_CHECK_MS));
 }
 
 /* Called with every commit */
@@ -1530,6 +1575,7 @@ static int mtk_dsi_host_detach(struct mipi_dsi_host *host,
 	struct mtk_dsi *dsi = host_to_dsi(host);
 
 	component_del(host->dev, &mtk_dsi_component_ops);
+	cancel_delayed_work_sync(&dsi->check_work);
 	drm_bridge_remove(&dsi->bridge);
 	return 0;
 }
@@ -1765,6 +1811,7 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 		return ret;
 
 	INIT_DELAYED_WORK(&dsi->idle_work, mtk_dsi_idle_work);
+	INIT_DELAYED_WORK(&dsi->check_work, mtk_dsi_check_work);
 
 	platform_set_drvdata(pdev, dsi);
 
