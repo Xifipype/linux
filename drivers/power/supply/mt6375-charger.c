@@ -80,6 +80,8 @@ enum {
 
 enum mt6375_chg_field {
 	F_CHG_EN,
+	F_HZ,
+	F_VBUS_OV,
 	F_AICR,
 	F_CV,
 	F_ICHG,
@@ -94,6 +96,8 @@ enum mt6375_chg_field {
 
 static const struct reg_field mt6375_chg_fields[F_MAX] = {
 	[F_CHG_EN]	= REG_FIELD(MT6375_REG_CHG_TOP1, 0, 0),
+	[F_HZ]		= REG_FIELD(MT6375_REG_CHG_TOP1, 3, 3),
+	[F_VBUS_OV]	= REG_FIELD(MT6375_REG_CHG_TOP2, 0, 1),
 	[F_AICR]	= REG_FIELD(MT6375_REG_CHG_AICR, 0, 6),
 	[F_CV]		= REG_FIELD(MT6375_REG_CHG_VCHG, 0, 6),
 	[F_ICHG]	= REG_FIELD(MT6375_REG_CHG_ICHG, 0, 5),
@@ -124,6 +128,9 @@ static const struct reg_field mt6375_chg_fields[F_MAX] = {
 #define MT6375_IEOC_STEP_UA	50000
 #define MT6375_IEOC_OFFSET	1
 #define MT6375_IEOC_MAX_UA	800000
+
+/* Input overvoltage threshold of 14.5 V */
+#define MT6375_VBUS_OV_14V5	3
 
 /* Battery temperature checks while an input supply is present */
 #define MT6375_TEMP_POLL_MS	10000
@@ -181,6 +188,7 @@ struct mt6375_chg_data {
 	int temp_warm;
 	int temp_max;
 	enum mt6375_chg_temp_zone zone;
+	bool hiz;	/* another charger uses the input */
 	struct mt6375_chg_limits limits[MT6375_ZONE_MAX];
 };
 
@@ -408,6 +416,8 @@ static int mt6375_chg_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = mt6375_chg_get_online(ddata, &val->intval);
+		if (ddata->hiz)
+			val->intval = 0;
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		ret = mt6375_chg_get_status(ddata, &val->intval);
@@ -463,6 +473,44 @@ static int mt6375_chg_set_normal_limit(struct mt6375_chg_data *ddata,
 	return 0;
 }
 
+static int mt6375_chg_apply_zone(struct mt6375_chg_data *ddata,
+				 enum mt6375_chg_temp_zone zone)
+{
+	const struct mt6375_chg_limits *lim = &ddata->limits[zone];
+	int ret;
+
+	if (!lim->ichg_ua || ddata->hiz)
+		return mt6375_chg_field_set(ddata, F_CHG_EN, 0);
+
+	ret = mt6375_chg_set_value(ddata, F_ICHG, lim->ichg_ua);
+	if (ret)
+		return ret;
+	ret = mt6375_chg_set_value(ddata, F_CV, lim->cv_uv);
+	if (ret)
+		return ret;
+	return mt6375_chg_field_set(ddata, F_CHG_EN, 1);
+}
+
+/*
+ * Drivers of another charger on the same input, such as a charge pump, take the
+ * charger offline: it stops charging and does not draw any current from VBUS.
+ */
+static int mt6375_chg_set_online(struct mt6375_chg_data *ddata, bool online)
+{
+	int ret;
+
+	guard(mutex)(&ddata->temp_lock);
+
+	ddata->hiz = !online;
+	if (online) {
+		ret = mt6375_chg_field_set(ddata, F_HZ, 0);
+		return ret ?: mt6375_chg_apply_zone(ddata, ddata->zone);
+	}
+
+	ret = mt6375_chg_field_set(ddata, F_CHG_EN, 0);
+	return ret ?: mt6375_chg_field_set(ddata, F_HZ, 1);
+}
+
 static int mt6375_chg_set_property(struct power_supply *psy,
 				   enum power_supply_property psp,
 				   const union power_supply_propval *val)
@@ -470,6 +518,8 @@ static int mt6375_chg_set_property(struct power_supply *psy,
 	struct mt6375_chg_data *ddata = power_supply_get_drvdata(psy);
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		return mt6375_chg_set_online(ddata, val->intval);
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		return mt6375_chg_set_value(ddata, F_AICR, val->intval);
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
@@ -847,24 +897,6 @@ mt6375_chg_next_zone(struct mt6375_chg_data *ddata, int temp)
 	return zone;
 }
 
-static int mt6375_chg_apply_zone(struct mt6375_chg_data *ddata,
-				 enum mt6375_chg_temp_zone zone)
-{
-	const struct mt6375_chg_limits *lim = &ddata->limits[zone];
-	int ret;
-
-	if (!lim->ichg_ua)
-		return mt6375_chg_field_set(ddata, F_CHG_EN, 0);
-
-	ret = mt6375_chg_set_value(ddata, F_ICHG, lim->ichg_ua);
-	if (ret)
-		return ret;
-	ret = mt6375_chg_set_value(ddata, F_CV, lim->cv_uv);
-	if (ret)
-		return ret;
-	return mt6375_chg_field_set(ddata, F_CHG_EN, 1);
-}
-
 static const char * const mt6375_chg_zone_names[] = {
 	[MT6375_ZONE_COLD]	= "cold, charging stopped",
 	[MT6375_ZONE_COOL]	= "cool, charging reduced",
@@ -994,6 +1026,15 @@ static int mt6375_chg_probe(struct platform_device *pdev)
 	ret = mt6375_chg_field_set(ddata, F_BC12_EN, 1);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to enable BC1.2\n");
+
+	/*
+	 * A charge pump can have a PPS source raise VBUS up to 11 V, and it can
+	 * have been running when the system went down.
+	 */
+	ret = mt6375_chg_field_set(ddata, F_VBUS_OV, MT6375_VBUS_OV_14V5) ?:
+	      mt6375_chg_field_set(ddata, F_HZ, 0);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to set up the input\n");
 
 	ddata->zone = MT6375_ZONE_NORMAL;
 	ret = devm_mutex_init(dev, &ddata->temp_lock);
