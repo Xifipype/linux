@@ -16,11 +16,13 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
+#include <sound/tlv.h>
 
 #define RT5512_REG_DEVID		0x00
 #define RT5512_REG_SYSTEM_CTRL		0x03
 #define RT5512_REG_SERIAL_CFG1		0x10
 #define RT5512_REG_TDM_CFG3		0x15
+#define RT5512_REG_VOL_CTRL		0x29
 #define RT5512_REG_PLL_CFG1		0x60
 #define RT5512_REG_MISC_CTRL1		0x98
 #define RT5512_REG_ANA_TOP_CTRL0	0xb5
@@ -74,6 +76,8 @@ static const struct reg_sequence rt5512_init_regs[] = {
 	{ 0x9d, 0x00fc },
 	{ 0x38, 0x9beb }, { 0x39, 0x8bac }, { 0x3a, 0x7e7d }, { 0x3b, 0x7395 },
 	{ 0x3c, 0x6a68 }, { 0x3d, 0x6295 }, { 0x3e, 0x5bd4 },
+	/* there is no speaker protection, start at the lowest volume */
+	{ RT5512_REG_VOL_CTRL, 0x00ff },
 };
 
 /* The few init entries that are read-modify-write rather than full writes. */
@@ -191,8 +195,17 @@ static int rt5512_component_probe(struct snd_soc_component *comp)
 	return ret;
 }
 
+static const DECLARE_TLV_DB_SCALE(rt5512_vol_tlv, -1155, 5, 0);
+
+static const struct snd_kcontrol_new rt5512_controls[] = {
+	SOC_SINGLE_TLV("Speaker Playback Volume", RT5512_REG_VOL_CTRL,
+		       0, 255, 1, rt5512_vol_tlv),
+};
+
 static const struct snd_soc_component_driver rt5512_component_driver = {
 	.probe			= rt5512_component_probe,
+	.controls		= rt5512_controls,
+	.num_controls		= ARRAY_SIZE(rt5512_controls),
 	.dapm_widgets		= rt5512_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(rt5512_dapm_widgets),
 	.dapm_routes		= rt5512_dapm_routes,
