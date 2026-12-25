@@ -74,17 +74,20 @@ config MTK_CONNSYS
 	  SoCs.
 
 config MTK_CONNSYS_GNSS
-	tristate "MediaTek connsys GNSS (GPS) subsystem"
+	tristate "MediaTek connsys GNSS receiver"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on HAVE_ARM_SMCCC && OF
-	depends on WWAN
+	depends on GNSS
 	depends on MTK_CONNSYS
 	help
-	  Say yes here to bring up the GPS subsystem of the MediaTek
-	  connectivity combo (connsys) on SoCs like the MT6878. The
-	  sensitive power sequencing is performed by the resident TF-A
-	  through an SMC service; this driver orchestrates it and talks
-	  to the GPS MCU. Currently a bring-up (milestone) driver.
+	  Say yes here to use the GNSS receiver in the MediaTek
+	  connectivity subsystem (connsys) of SoCs like the MT6878. It
+	  shows up as a GNSS device that carries the measurements of the
+	  satellites in a binary protocol, userspace has to compute the
+	  position from them.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-connsys-gnss.
 
 config MTK_CCCI
 	tristate "MediaTek modem control and communication (CCCI)"
