@@ -71,7 +71,7 @@
 		compatible = "mediatek,mt6878-mt6369-sound";
 		mediatek,platform = <&afe>;
 		mediatek,audio-codec = <&mt6369_codec>;
-		mediatek,speaker-codec = <&tfa9873>;
+		mediatek,speaker-codec = <&tfa9873>, <&rt5512>;
 	};
 
 	/* Connectivity subsystem (WiFi/BT/GPS) with MT6631 A-die */
@@ -1144,7 +1144,7 @@
 	status = "okay";
 
 	typec-mux@42 {
-		compatible = "fcs,fsa4480";
+		compatible = "halomicro,hl5280", "fcs,fsa4480";
 		reg = <0x42>;
 		mode-switch;
 		orientation-switch;
@@ -1197,8 +1197,16 @@
 	tfa9873: amplifier@34 {
 		compatible = "nxp,tfa9873";
 		reg = <0x34>;
+		interrupts-extended = <&pio 41 IRQ_TYPE_EDGE_FALLING>;
 		#sound-dai-cells = <0>;
 		reset-gpios = <&pio 195 GPIO_ACTIVE_HIGH>;
+	};
+
+	/* Alternative to the TFA9873, only one of them is fitted */
+	rt5512: amplifier@5c {
+		compatible = "richtek,rt5512";
+		reg = <0x5c>;
+		#sound-dai-cells = <0>;
 	};
 
 	led-controller@63 {
