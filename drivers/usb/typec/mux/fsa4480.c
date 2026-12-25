@@ -6,6 +6,7 @@
 
 #include <linux/bits.h>
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -31,7 +32,9 @@
 #define FSA4480_DELAY_L_SENSE	0x0f
 #define FSA4480_DELAY_L_AGND	0x10
 #define FSA4480_FUNCTION_ENABLE	0x12
+#define FSA4480_DETECTION_INT	0x18
 #define FSA4480_RESET		0x1e
+#define FSA4480_CURRENT_SOURCE	0x1f
 #define FSA4480_MAX_REGISTER	0x1f
 
 #define FSA4480_ENABLE_DEVICE	BIT(7)
@@ -48,6 +51,15 @@
 #define FSA4480_SEL_AGND	BIT(0)
 
 #define FSA4480_ENABLE_AUTO_JACK_DETECT	BIT(0)
+#define FSA4480_ENABLE_SLOW_TURN_ON	BIT(3)
+
+#define FSA4480_JACK_DETECTED		BIT(2)
+
+#define FSA4480_CURRENT_SOURCE_100UA	0x01
+
+/* MIC and AGND on either pair of the SBU pins, for the two headset pinouts */
+#define FSA4480_STATUS1_HEADSET		0x0a
+#define FSA4480_STATUS1_HEADSET_SWAP	0x11
 
 struct fsa4480 {
 	struct i2c_client *client;
@@ -65,7 +77,9 @@ struct fsa4480 {
 	unsigned int svid;
 
 	u8 cur_enable;
+	u8 cur_sel;
 	bool swap_sbu_lanes;
+	bool is_hl5280;
 };
 
 static const struct regmap_config fsa4480_regmap_config = {
@@ -75,6 +89,65 @@ static const struct regmap_config fsa4480_regmap_config = {
 	/* Accesses only done under fsa4480->lock */
 	.disable_locking = true,
 };
+
+/* The HL5280 needs all switches open while the selection changes */
+static void hl5280_switch(struct fsa4480 *fsa, u8 sel, u8 enable)
+{
+	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, FSA4480_ENABLE_DEVICE);
+	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
+	usleep_range(50, 100);
+	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+}
+
+static bool hl5280_jack_detected(struct fsa4480 *fsa)
+{
+	unsigned int flags = 0, func = FSA4480_ENABLE_AUTO_JACK_DETECT;
+
+	regmap_read(fsa->regmap, FSA4480_DETECTION_INT, &flags);
+	regmap_read(fsa->regmap, FSA4480_FUNCTION_ENABLE, &func);
+
+	return (flags & FSA4480_JACK_DETECTED) ||
+	       !(func & FSA4480_ENABLE_AUTO_JACK_DETECT);
+}
+
+/*
+ * The detection sets the MIC, AGND and sense switches. It may miss the headset
+ * with the default current, and it leaves plugs without a microphone undecided.
+ */
+static void hl5280_set_audio(struct fsa4480 *fsa, u8 enable)
+{
+	unsigned int status;
+	bool done;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (i)
+			regmap_write(fsa->regmap, FSA4480_CURRENT_SOURCE,
+				     FSA4480_CURRENT_SOURCE_100UA);
+		hl5280_switch(fsa, 0, enable);
+		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
+			     FSA4480_ENABLE_SLOW_TURN_ON |
+			     FSA4480_ENABLE_AUTO_JACK_DETECT);
+		read_poll_timeout(hl5280_jack_detected, done, done, 1000, 10000,
+				  true, fsa);
+		if (done)
+			break;
+	}
+	if (!done) {
+		dev_warn(&fsa->client->dev, "headset detection failed\n");
+		return;
+	}
+
+	if (regmap_read(fsa->regmap, FSA4480_SWITCH_STATUS1, &status) ||
+	    status == FSA4480_STATUS1_HEADSET ||
+	    status == FSA4480_STATUS1_HEADSET_SWAP)
+		return;
+
+	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT,
+		     status & FSA4480_STATUS1_HEADSET ? 0 :
+		     FSA4480_SEL_SENSE | FSA4480_SEL_MIC | FSA4480_SEL_AGND);
+}
 
 static int fsa4480_set(struct fsa4480 *fsa)
 {
@@ -118,6 +191,24 @@ static int fsa4480_set(struct fsa4480 *fsa)
 		enable |= FSA4480_ENABLE_USB | FSA4480_ENABLE_AGND;
 	} else
 		return -EOPNOTSUPP;
+
+	if (fsa->is_hl5280) {
+		if (enable & FSA4480_ENABLE_AGND)
+			enable |= FSA4480_ENABLE_SENSE | FSA4480_ENABLE_MIC;
+		/* Do not interrupt USB for nothing */
+		if (enable == fsa->cur_enable && sel == fsa->cur_sel)
+			return 0;
+
+		if (enable & FSA4480_ENABLE_AGND)
+			hl5280_set_audio(fsa, enable);
+		else
+			hl5280_switch(fsa, sel, enable);
+
+		fsa->cur_enable = enable;
+		fsa->cur_sel = sel;
+
+		return 0;
+	}
 
 	if (fsa->cur_enable & FSA4480_ENABLE_SBU) {
 		/* Disable SBU output while re-configuring the switch */
@@ -264,6 +355,7 @@ static int fsa4480_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	fsa->client = client;
+	fsa->is_hl5280 = device_is_compatible(dev, "halomicro,hl5280");
 	mutex_init(&fsa->lock);
 
 	ret = fsa4480_parse_data_lanes_mapping(fsa);
@@ -289,6 +381,7 @@ static int fsa4480_probe(struct i2c_client *client)
 
 	/* Safe mode */
 	fsa->cur_enable = FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB;
+	fsa->cur_sel = FSA4480_SEL_USB;
 	fsa->mode = TYPEC_STATE_SAFE;
 	fsa->orientation = TYPEC_ORIENTATION_NONE;
 
