@@ -16,7 +16,11 @@ description:
 
 properties:
   compatible:
-    const: mediatek,cpufreq-hw
+    oneOf:
+      - const: mediatek,cpufreq-hw
+      - items:
+          - const: mediatek,mt6878-cpufreq-hw
+          - const: mediatek,cpufreq-hw
 
   reg:
     minItems: 1
