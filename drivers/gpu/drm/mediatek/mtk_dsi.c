@@ -234,6 +234,7 @@ struct mtk_dsi {
 	struct drm_encoder encoder;
 	struct drm_bridge bridge;
 	struct drm_bridge *next_bridge;
+	struct drm_panel *panel;
 	struct drm_connector *connector;
 	struct phy *phy;
 
@@ -250,7 +251,8 @@ struct mtk_dsi {
 	enum mipi_dsi_pixel_format format;
 	unsigned int lanes;
 	struct drm_dsc_config *dsc;
-	struct videomode vm;
+	struct drm_display_mode mode;
+	struct videomode vm;		/* timing that is running */
 	struct mtk_phy_timing phy_timing;
 	int refcount;
 	bool enabled;
@@ -971,6 +973,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	if (++dsi->refcount != 1)
 		return 0;
 
+	drm_display_mode_to_videomode(&dsi->mode, &dsi->vm);
+
 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (ret < 0) {
 		dev_err(dev, "Unknown MIPI DSI format %d\n", dsi->format);
@@ -1135,7 +1139,7 @@ static void mtk_dsi_bridge_mode_set(struct drm_bridge *bridge,
 {
 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
 
-	drm_display_mode_to_videomode(adjusted, &dsi->vm);
+	drm_mode_copy(&dsi->mode, adjusted);
 }
 
 static void mtk_dsi_bridge_atomic_disable(struct drm_bridge *bridge,
@@ -1243,6 +1247,64 @@ const struct drm_dsc_config *mtk_dsi_ddp_get_dsc(struct device *dev)
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 
 	return dsi->dsc;
+}
+
+bool mtk_dsi_ddp_can_set_mode(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	return dsi->panel && dsi->panel->funcs->set_mode &&
+	       mtk_dsi_use_burst_timing(dsi);
+}
+
+/*
+ * Only the blanking differs, and the lanes run at the rate of the panel: stop
+ * the stream after the current frame and go on with the new timing.
+ */
+static void mtk_dsi_switch_mode(struct mtk_dsi *dsi,
+				const struct drm_display_mode *mode)
+{
+	struct drm_device *drm = dsi->bridge.dev;
+	struct videomode vm = { };
+	int ret;
+
+	drm_display_mode_to_videomode(mode, &vm);
+	if (!memcmp(&vm, &dsi->vm, sizeof(vm)))
+		return;
+
+	mutex_lock(&dsi->transfer_lock);
+	mtk_dsi_stop(dsi);
+	ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+	mutex_unlock(&dsi->transfer_lock);
+
+	/* A transfer does not start the stream if it finds it stopped */
+	if (!ret)
+		ret = dsi->panel->funcs->set_mode(dsi->panel, mode);
+
+	mutex_lock(&dsi->transfer_lock);
+	if (ret) {
+		drm_err(drm, "failed to switch to %d Hz: %d\n",
+			drm_mode_vrefresh(mode), ret);
+	} else {
+		dsi->vm = vm;
+		mtk_dsi_config_vdo_timing(dsi);
+		mtk_dsi_vdomode_buf_config(dsi);
+	}
+	mtk_dsi_set_mode(dsi);
+	mtk_dsi_start(dsi);
+	mutex_unlock(&dsi->transfer_lock);
+}
+
+/* Called with every commit */
+void mtk_dsi_ddp_set_mode(struct device *dev, const struct drm_display_mode *mode)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	if (!dsi->enabled || !mtk_dsi_ddp_can_set_mode(dev))
+		return;
+
+	drm_mode_copy(&dsi->mode, mode);
+	mtk_dsi_switch_mode(dsi, &dsi->mode);
 }
 
 /*
@@ -1422,6 +1484,10 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 		if (IS_ERR(dsi->next_bridge))
 			return PTR_ERR(dsi->next_bridge);
 	}
+
+	dsi->panel = of_drm_find_panel(device->dev.of_node);
+	if (IS_ERR(dsi->panel))
+		dsi->panel = NULL;
 
 	drm_bridge_add(&dsi->bridge);
 

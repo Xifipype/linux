@@ -962,6 +962,24 @@ disable:
 	mtk_crtc->enabled = false;
 }
 
+static int mtk_crtc_atomic_check(struct drm_crtc *crtc,
+				 struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old_state = drm_atomic_get_old_crtc_state(state, crtc);
+	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+
+	/* The output can change the blanking, and so the refresh rate, on the fly */
+	if (new_state->mode_changed && !new_state->connectors_changed &&
+	    old_state->active && new_state->active &&
+	    old_state->adjusted_mode.hdisplay == new_state->adjusted_mode.hdisplay &&
+	    old_state->adjusted_mode.vdisplay == new_state->adjusted_mode.vdisplay &&
+	    mtk_ddp_comp_can_set_mode(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]))
+		new_state->mode_changed = false;
+
+	return 0;
+}
+
 static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
@@ -999,6 +1017,10 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 			mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
 		}
 	mtk_crtc_update_config(mtk_crtc, !!mtk_crtc->event);
+
+	if (crtc->state->active)
+		mtk_ddp_comp_set_mode(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1],
+				      &crtc->state->adjusted_mode);
 }
 
 static const struct drm_crtc_funcs mtk_crtc_funcs = {
@@ -1016,6 +1038,7 @@ static const struct drm_crtc_helper_funcs mtk_crtc_helper_funcs = {
 	.mode_fixup	= mtk_crtc_mode_fixup,
 	.mode_set_nofb	= mtk_crtc_mode_set_nofb,
 	.mode_valid	= mtk_crtc_mode_valid,
+	.atomic_check	= mtk_crtc_atomic_check,
 	.atomic_begin	= mtk_crtc_atomic_begin,
 	.atomic_flush	= mtk_crtc_atomic_flush,
 	.atomic_enable	= mtk_crtc_atomic_enable,

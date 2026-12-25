@@ -65,6 +65,10 @@ struct mtk_ddp_comp_funcs {
 	void (*trigger)(struct device *dev, struct cmdq_pkt *cmdq_pkt);
 	/* DSC parameters of the sink of an output, NULL if uncompressed */
 	const struct drm_dsc_config *(*get_dsc)(struct device *dev);
+	/* Whether the blanking can change while the output runs */
+	bool (*can_set_mode)(struct device *dev);
+	/* Tell the output the mode of the CRTC, with every commit */
+	void (*set_mode)(struct device *dev, const struct drm_display_mode *mode);
 	/* Pass the sink's DSC parameters (or NULL) to a DSC encoder */
 	void (*set_dsc)(struct device *dev, const struct drm_dsc_config *dsc);
 	void (*register_vblank_cb)(struct device *dev,
@@ -183,6 +187,19 @@ mtk_ddp_comp_get_dsc(struct mtk_ddp_comp *comp)
 	if (comp->funcs && comp->funcs->get_dsc)
 		return comp->funcs->get_dsc(comp->dev);
 	return NULL;
+}
+
+static inline bool mtk_ddp_comp_can_set_mode(struct mtk_ddp_comp *comp)
+{
+	return comp->funcs && comp->funcs->can_set_mode &&
+	       comp->funcs->can_set_mode(comp->dev);
+}
+
+static inline void mtk_ddp_comp_set_mode(struct mtk_ddp_comp *comp,
+					 const struct drm_display_mode *mode)
+{
+	if (comp->funcs && comp->funcs->set_mode)
+		comp->funcs->set_mode(comp->dev, mode);
 }
 
 static inline void mtk_ddp_comp_set_dsc(struct mtk_ddp_comp *comp,
