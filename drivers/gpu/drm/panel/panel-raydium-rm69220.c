@@ -1,57 +1,68 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Raydium RM69220 AMOLED panel (Nothing Phone 3a Lite / galaxian)
+ * Raydium RM69220 AMOLED panels of the Nothing CMF Phone 2 Pro and
+ * Phone (3a) Lite, 1080x2392 with DSC in video mode
+ *
+ * Command sequences and timings from Nothing's panel-rm69220-boe and
+ * panel-rm69220-vxn drivers.
  */
 
 #include <linux/backlight.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/of.h>
+#include <linux/property.h>
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
-#include <drm/drm_probe_helper.h>
 
 #include <video/mipi_display.h>
 
-#define RM69220_WIDTH		1080
-#define RM69220_HEIGHT		2392
 /* Cap at 2200/4095 (normal SDR max) to prevent AMOLED HBM/HDR overdrive */
 #define RM69220_MAX_BRIGHTNESS	2200
 
-struct rm69220_cmd {
-	bool gen;
-	u8 len;
-	u8 delay_ms;
-	u8 data[16];
+/* Refresh rate register on page 0, the value depends on the panel vendor */
+#define RM69220_RATE		0x2f
+
+struct rm69220_mode {
+	struct drm_display_mode mode;
+	u8 rate;
 };
 
 struct rm69220_variant {
-	const struct drm_display_mode *mode_60;
-	const struct drm_display_mode *mode_120;
-	const struct rm69220_cmd *init_cmds;
-	size_t num_init_cmds;
+	const struct rm69220_mode *modes;
+	unsigned int num_modes;
+	const u8 (*init)[2];
+	unsigned int num_init;
+	const u8 (*init_late)[2];
+	unsigned int num_init_late;
 	unsigned long hs_rate;
+	unsigned int display_off_ms;
+	unsigned int sleep_in_ms;
+	unsigned int standby_ms;
 };
 
 struct rm69220 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
-	struct backlight_device *backlight;
+	struct drm_connector *connector;
 	struct gpio_desc *reset_gpio;
-	struct gpio_desc *vddi_en_gpio;
-	struct gpio_desc *dvdd_en_gpio;
-	struct gpio_desc *vci_en_gpio;
+	struct gpio_desc *vddi_gpio;
+	struct gpio_desc *dvdd_gpio;
+	struct gpio_desc *vci_gpio;
 	const struct rm69220_variant *variant;
-	struct mutex lock;
-	u32 refresh_rate;
-	bool prepared;
+	struct mutex lock;	/* protects enabled against backlight updates */
 	bool enabled;
+	bool powered;
 };
 
 static inline struct rm69220 *to_rm69220(struct drm_panel *panel)
@@ -59,436 +70,277 @@ static inline struct rm69220 *to_rm69220(struct drm_panel *panel)
 	return container_of(panel, struct rm69220, panel);
 }
 
-static const struct rm69220_cmd rm69220_boe_init_cmds[] = {
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x76 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9a, 0x10 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9b, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x77 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9a, 0x10 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9b, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x78 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9a, 0x10 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9b, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x79 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9a, 0xf0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9b, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x74 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x1a, 0xe0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x1b, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9b, 0x9b } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xa0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x66, 0x06 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x49 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x87, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3f, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xa0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x04, 0x07 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4b, 0x40 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4d, 0x40 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x40 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc0, 0x36 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xbf, 0x87 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xa1 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x58, 0x67 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x75, 0xa7 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0xad, 0x58 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0xae, 0x09 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x2f, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd4 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x61, 0x08 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0xa2, 0x04 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfa, 0x01 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd2 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x97, 0x08 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x36, 0x11 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x39, 0x89 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3a, 0x30 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3b, 0x80 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3d, 0x09 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3f, 0x58 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x40, 0x04 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x41, 0x38 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x42, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x43, 0x0d } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x44, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x45, 0x1c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x46, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x47, 0x1c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x48, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x49, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4a, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4b, 0x0e } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4d, 0x20 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4e, 0x01 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4f, 0x39 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x50, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x51, 0x07 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x53, 0x0c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x54, 0x08 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x55, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x56, 0x07 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x58, 0xd3 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x59, 0x18 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5a, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5b, 0x10 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5c, 0xf0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5d, 0x03 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5e, 0x0c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5f, 0x20 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x60, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x61, 0x06 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x62, 0x0b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x63, 0x0b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x64, 0x33 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x65, 0x0e } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x66, 0x1c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x67, 0x2a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x68, 0x38 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x69, 0x46 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6a, 0x54 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6b, 0x62 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6c, 0x69 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6d, 0x70 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6e, 0x77 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6f, 0x79 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x70, 0x7b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x71, 0x7d } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x72, 0x7e } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x73, 0x01 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x74, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x75, 0x01 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x76, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x77, 0x09 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x78, 0x40 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x79, 0x09 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7a, 0xbe } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7b, 0x19 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7c, 0xfc } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7d, 0x19 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7e, 0xfa } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7f, 0x19 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x80, 0xf8 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x81, 0x1a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x82, 0x38 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x83, 0x1a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x84, 0x78 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x85, 0x1a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x86, 0xb6 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x87, 0x2a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x88, 0xf6 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x89, 0x2b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8a, 0x34 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8b, 0x2b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8c, 0x74 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8d, 0x3b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8e, 0x74 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8f, 0x6b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x90, 0xf4 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x91, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x92, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x93, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x94, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x95, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x96, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xa0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x06, 0x76 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7c, 0x15 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x11, 0x75 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x92, 0x03 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x42 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x17, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd4 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x40, 0x03 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xfd } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x80, 0x04 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x83, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xa1 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x74, 0x70 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc3, 0x83 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc4, 0xff } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc5, 0x7f } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfa, 0x01 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc1, 0x03 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc2, 0x03 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x35, 0x00 } },
-	{ .gen = false, .len = 3, .delay_ms = 0, .data = { 0x51, 0x00, 0x03 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x00 } },
-	{ .gen = false, .len = 1, .delay_ms = 120, .data = { 0x11 } },
-	{ .gen = false, .len = 1, .delay_ms = 0, .data = { 0x29 } },
+/*
+ * Registers from 0xb0 on are written with generic packets, the others with DCS
+ * packets. Register 0xfe selects the page. The refresh rate register gets the
+ * value of the active mode instead of the one in the table.
+ */
+static const u8 rm69220_boe_init[][2] = {
+	{ 0xfe, 0x76 }, { 0x9a, 0x10 }, { 0x9b, 0x00 },
+	{ 0xfe, 0x77 }, { 0x9a, 0x10 }, { 0x9b, 0x00 },
+	{ 0xfe, 0x78 }, { 0x9a, 0x10 }, { 0x9b, 0x00 },
+	{ 0xfe, 0x79 }, { 0x9a, 0xf0 }, { 0x9b, 0x00 },
+	{ 0xfe, 0x74 }, { 0x1a, 0xe0 }, { 0x1b, 0x00 },
+	{ 0xfe, 0xd0 }, { 0x9b, 0x9b },
+	{ 0xfe, 0xa0 }, { 0x66, 0x06 },
+	{ 0xfe, 0x49 }, { 0x87, 0x00 }, { 0x3f, 0x00 },
+	{ 0xfe, 0xa0 }, { 0x04, 0x07 }, { 0x4b, 0x40 }, { 0x4d, 0x40 },
+	{ 0xfe, 0x40 }, { 0xc0, 0x36 }, { 0xbf, 0x87 },
+	{ 0xfe, 0xa1 }, { 0x58, 0x67 }, { 0x75, 0xa7 },
+	{ 0xfe, 0xd0 }, { 0xad, 0x58 }, { 0xae, 0x09 },
+	{ 0xfe, 0x00 }, { 0x2f, 0x00 },
+	{ 0xfe, 0xd4 }, { 0x61, 0x08 }, { 0xa2, 0x04 },
+	{ 0xfe, 0x00 }, { 0xfa, 0x01 },
 };
 
-static const struct rm69220_cmd rm69220_vxn_init_cmds[] = {
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x9b, 0x9b } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x2f, 0x07 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0xd2 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x97, 0x08 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x36, 0x11 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x39, 0x89 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3a, 0x30 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3b, 0x80 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3d, 0x09 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x3f, 0x58 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x40, 0x04 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x41, 0x38 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x42, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x43, 0x0d } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x44, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x45, 0x1c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x46, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x47, 0x1c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x48, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x49, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4a, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4b, 0x0e } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4d, 0x20 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4e, 0x01 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x4f, 0x39 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x50, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x51, 0x07 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x53, 0x0c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x54, 0x08 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x55, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x56, 0x07 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x58, 0xd3 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x59, 0x18 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5a, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5b, 0x10 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5c, 0xf0 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5d, 0x03 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5e, 0x0c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x5f, 0x20 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x60, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x61, 0x06 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x62, 0x0b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x63, 0x0b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x64, 0x33 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x65, 0x0e } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x66, 0x1c } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x67, 0x2a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x68, 0x38 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x69, 0x46 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6a, 0x54 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6b, 0x62 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6c, 0x69 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6d, 0x70 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6e, 0x77 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x6f, 0x79 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x70, 0x7b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x71, 0x7d } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x72, 0x7e } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x73, 0x01 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x74, 0x02 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x75, 0x01 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x76, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x77, 0x09 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x78, 0x40 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x79, 0x09 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7a, 0xbe } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7b, 0x19 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7c, 0xfc } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7d, 0x19 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7e, 0xfa } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x7f, 0x19 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x80, 0xf8 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x81, 0x1a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x82, 0x38 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x83, 0x1a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x84, 0x78 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x85, 0x1a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x86, 0xb6 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x87, 0x2a } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x88, 0xf6 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x89, 0x2b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8a, 0x34 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8b, 0x2b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8c, 0x74 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8d, 0x3b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8e, 0x74 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x8f, 0x6b } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x90, 0xf4 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x91, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x92, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x93, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x94, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x95, 0x00 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x96, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfa, 0x01 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xfe, 0x00 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc1, 0x03 } },
-	{ .gen = true, .len = 2, .delay_ms = 0, .data = { 0xc2, 0x03 } },
-	{ .gen = false, .len = 2, .delay_ms = 0, .data = { 0x35, 0x00 } },
-	{ .gen = false, .len = 1, .delay_ms = 120, .data = { 0x11 } },
-	{ .gen = false, .len = 1, .delay_ms = 0, .data = { 0x29 } },
+static const u8 rm69220_boe_init_late[][2] = {
+	{ 0xfe, 0xa0 }, { 0x06, 0x76 }, { 0x7c, 0x15 },
+	{ 0xfe, 0xd0 }, { 0x11, 0x75 }, { 0x92, 0x03 },
+	{ 0xfe, 0x42 }, { 0x17, 0x00 },
+	{ 0xfe, 0xd4 }, { 0x40, 0x03 },
+	{ 0xfe, 0xfd }, { 0x80, 0x04 }, { 0x83, 0x00 },
+	{ 0xfe, 0xa1 }, { 0x74, 0x70 }, { 0xc3, 0x83 }, { 0xc4, 0xff },
+	{ 0xc5, 0x7f },
+	{ 0xfe, 0x00 }, { 0xfa, 0x01 }, { 0xc1, 0x03 }, { 0xc2, 0x03 },
+	{ 0x35, 0x00 },
 };
 
-static const struct drm_display_mode rm69220_boe_mode_60 = {
-	.clock = 342874,
-	.hdisplay = 1080,
-	.hsync_start = 1102,
-	.hsync_end = 1106,
-	.htotal = 1142,
-	.vdisplay = 2392,
-	.vsync_start = 4948,
-	.vsync_end = 4952,
-	.vtotal = 5004,
-	.width_mm = 70,
-	.height_mm = 155,
+static const u8 rm69220_vxn_init[][2] = {
+	{ 0xfe, 0xd0 }, { 0x9b, 0x9b },
+	{ 0xfe, 0x00 }, { 0x2f, 0x05 },
 };
 
-static const struct drm_display_mode rm69220_boe_mode_120 = {
-	.clock = 345340,
-	.hdisplay = 1080,
-	.hsync_start = 1102,
-	.hsync_end = 1106,
-	.htotal = 1142,
-	.vdisplay = 2392,
-	.vsync_start = 2464,
-	.vsync_end = 2468,
-	.vtotal = 2520,
-	.width_mm = 70,
-	.height_mm = 155,
+static const u8 rm69220_vxn_init_late[][2] = {
+	{ 0xfa, 0x01 },
+	{ 0xfe, 0x00 }, { 0xc1, 0x03 }, { 0xc2, 0x03 }, { 0x35, 0x00 },
 };
 
-static const struct drm_display_mode rm69220_vxn_mode_60 = {
-	.clock = 367718,
-	.hdisplay = 1080,
-	.hsync_start = 1188,
-	.hsync_end = 1192,
-	.htotal = 1216,
-	.vdisplay = 2392,
-	.vsync_start = 5020,
-	.vsync_end = 5024,
-	.vtotal = 5040,
-	.width_mm = 70,
-	.height_mm = 155,
+/* DSC picture parameters, the same on both panels */
+static const u8 rm69220_pps[][2] = {
+	{ 0xfe, 0xd2 }, { 0x97, 0x08 }, { 0x36, 0x11 }, { 0x39, 0x89 },
+	{ 0x3a, 0x30 }, { 0x3b, 0x80 }, { 0x3d, 0x09 }, { 0x3f, 0x58 },
+	{ 0x40, 0x04 }, { 0x41, 0x38 }, { 0x42, 0x00 }, { 0x43, 0x0d },
+	{ 0x44, 0x02 }, { 0x45, 0x1c }, { 0x46, 0x02 }, { 0x47, 0x1c },
+	{ 0x48, 0x02 }, { 0x49, 0x00 }, { 0x4a, 0x02 }, { 0x4b, 0x0e },
+	{ 0x4d, 0x20 }, { 0x4e, 0x01 }, { 0x4f, 0x39 }, { 0x50, 0x00 },
+	{ 0x51, 0x07 }, { 0x53, 0x0c }, { 0x54, 0x08 }, { 0x55, 0x00 },
+	{ 0x56, 0x07 }, { 0x58, 0xd3 }, { 0x59, 0x18 }, { 0x5a, 0x00 },
+	{ 0x5b, 0x10 }, { 0x5c, 0xf0 }, { 0x5d, 0x03 }, { 0x5e, 0x0c },
+	{ 0x5f, 0x20 }, { 0x60, 0x00 }, { 0x61, 0x06 }, { 0x62, 0x0b },
+	{ 0x63, 0x0b }, { 0x64, 0x33 }, { 0x65, 0x0e }, { 0x66, 0x1c },
+	{ 0x67, 0x2a }, { 0x68, 0x38 }, { 0x69, 0x46 }, { 0x6a, 0x54 },
+	{ 0x6b, 0x62 }, { 0x6c, 0x69 }, { 0x6d, 0x70 }, { 0x6e, 0x77 },
+	{ 0x6f, 0x79 }, { 0x70, 0x7b }, { 0x71, 0x7d }, { 0x72, 0x7e },
+	{ 0x73, 0x01 }, { 0x74, 0x02 }, { 0x75, 0x01 }, { 0x76, 0x00 },
+	{ 0x77, 0x09 }, { 0x78, 0x40 }, { 0x79, 0x09 }, { 0x7a, 0xbe },
+	{ 0x7b, 0x19 }, { 0x7c, 0xfc }, { 0x7d, 0x19 }, { 0x7e, 0xfa },
+	{ 0x7f, 0x19 }, { 0x80, 0xf8 }, { 0x81, 0x1a }, { 0x82, 0x38 },
+	{ 0x83, 0x1a }, { 0x84, 0x78 }, { 0x85, 0x1a }, { 0x86, 0xb6 },
+	{ 0x87, 0x2a }, { 0x88, 0xf6 }, { 0x89, 0x2b }, { 0x8a, 0x34 },
+	{ 0x8b, 0x2b }, { 0x8c, 0x74 }, { 0x8d, 0x3b }, { 0x8e, 0x74 },
+	{ 0x8f, 0x6b }, { 0x90, 0xf4 }, { 0x91, 0x00 }, { 0x92, 0x00 },
+	{ 0x93, 0x00 }, { 0x94, 0x00 }, { 0x95, 0x00 }, { 0x96, 0x00 },
 };
 
-static const struct drm_display_mode rm69220_vxn_mode_120 = {
-	.clock = 367718,
-	.hdisplay = 1080,
-	.hsync_start = 1188,
-	.hsync_end = 1192,
-	.htotal = 1216,
-	.vdisplay = 2392,
-	.vsync_start = 2500,
-	.vsync_end = 2504,
-	.vtotal = 2520,
-	.width_mm = 70,
-	.height_mm = 155,
+#define RM69220_MODE(clk, hss, hse, ht, vss, vse, vt, rate_code) {	\
+	.mode = {							\
+		.clock = (clk),						\
+		.hdisplay = 1080,					\
+		.hsync_start = (hss),					\
+		.hsync_end = (hse),					\
+		.htotal = (ht),						\
+		.vdisplay = 2392,					\
+		.vsync_start = (vss),					\
+		.vsync_end = (vse),					\
+		.vtotal = (vt),						\
+		.width_mm = 70,						\
+		.height_mm = 157,					\
+		.type = DRM_MODE_TYPE_DRIVER,				\
+	},								\
+	.rate = (rate_code),						\
+}
+
+/* 120, 90 and 60 Hz, the first mode is the preferred one */
+static const struct rm69220_mode rm69220_boe_modes[] = {
+	RM69220_MODE(345340, 1102, 1106, 1142, 2464, 2468, 2520, 0x00),
+	RM69220_MODE(342874, 1102, 1106, 1142, 3280, 3284, 3336, 0x05),
+	RM69220_MODE(342874, 1102, 1106, 1142, 4948, 4952, 5004, 0x06),
+};
+
+static const struct rm69220_mode rm69220_vxn_modes[] = {
+	RM69220_MODE(367718, 1188, 1192, 1216, 2500, 2504, 2520, 0x05),
+	RM69220_MODE(367718, 1188, 1192, 1216, 3340, 3344, 3360, 0x06),
+	RM69220_MODE(367718, 1188, 1192, 1216, 5020, 5024, 5040, 0x07),
 };
 
 static const struct rm69220_variant rm69220_boe_variant = {
-	.mode_60 = &rm69220_boe_mode_60,
-	.mode_120 = &rm69220_boe_mode_120,
-	.init_cmds = rm69220_boe_init_cmds,
-	.num_init_cmds = ARRAY_SIZE(rm69220_boe_init_cmds),
+	.modes = rm69220_boe_modes,
+	.num_modes = ARRAY_SIZE(rm69220_boe_modes),
+	.init = rm69220_boe_init,
+	.num_init = ARRAY_SIZE(rm69220_boe_init),
+	.init_late = rm69220_boe_init_late,
+	.num_init_late = ARRAY_SIZE(rm69220_boe_init_late),
 	.hs_rate = 885000000,
+	.display_off_ms = 16,
+	.standby_ms = 100,
 };
 
 static const struct rm69220_variant rm69220_vxn_variant = {
-	.mode_60 = &rm69220_vxn_mode_60,
-	.mode_120 = &rm69220_vxn_mode_120,
-	.init_cmds = rm69220_vxn_init_cmds,
-	.num_init_cmds = ARRAY_SIZE(rm69220_vxn_init_cmds),
+	.modes = rm69220_vxn_modes,
+	.num_modes = ARRAY_SIZE(rm69220_vxn_modes),
+	.init = rm69220_vxn_init,
+	.num_init = ARRAY_SIZE(rm69220_vxn_init),
+	.init_late = rm69220_vxn_init_late,
+	.num_init_late = ARRAY_SIZE(rm69220_vxn_init_late),
 	.hs_rate = 1038000000,
+	.display_off_ms = 120,
+	.sleep_in_ms = 16,
 };
+
+static void rm69220_write_table(struct mipi_dsi_multi_context *dsi_ctx,
+				const u8 (*cmds)[2], unsigned int num, u8 rate)
+{
+	unsigned int i;
+
+	for (i = 0; i < num; i++) {
+		u8 cmd[2] = { cmds[i][0], cmds[i][1] };
+
+		if (cmd[0] == RM69220_RATE)
+			cmd[1] = rate;
+
+		if (cmd[0] < 0xb0)
+			mipi_dsi_dcs_write_buffer_multi(dsi_ctx, cmd, sizeof(cmd));
+		else
+			mipi_dsi_generic_write_multi(dsi_ctx, cmd, sizeof(cmd));
+	}
+}
+
+static const struct rm69220_mode *rm69220_current_mode(struct rm69220 *ctx)
+{
+	const struct rm69220_variant *variant = ctx->variant;
+	struct drm_connector_state *state;
+	unsigned int i;
+
+	state = ctx->connector ? ctx->connector->state : NULL;
+	if (state && state->crtc)
+		for (i = 0; i < variant->num_modes; i++)
+			if (drm_mode_match(&state->crtc->state->mode,
+					   &variant->modes[i].mode,
+					   DRM_MODE_MATCH_TIMINGS))
+				return &variant->modes[i];
+
+	return &variant->modes[0];
+}
 
 static void rm69220_power_off(struct rm69220 *ctx)
 {
-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(1000, 5000);
-	gpiod_set_value_cansleep(ctx->vci_en_gpio, 0);
-	usleep_range(1000, 5000);
-	gpiod_set_value_cansleep(ctx->dvdd_en_gpio, 0);
-	usleep_range(1000, 5000);
-	gpiod_set_value_cansleep(ctx->vddi_en_gpio, 0);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	usleep_range(2000, 3000);
+	gpiod_set_value_cansleep(ctx->vci_gpio, 0);
+	usleep_range(2000, 3000);
+	gpiod_set_value_cansleep(ctx->dvdd_gpio, 0);
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(ctx->vddi_gpio, 0);
+	ctx->powered = false;
 }
 
-static void rm69220_reset(struct rm69220 *ctx)
+static void rm69220_power_on(struct rm69220 *ctx,
+			     struct mipi_dsi_multi_context *dsi_ctx)
 {
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(10000, 11000);
+	gpiod_set_value_cansleep(ctx->vddi_gpio, 1);
+	usleep_range(2000, 3000);
+	gpiod_set_value_cansleep(ctx->dvdd_gpio, 1);
+	usleep_range(2000, 3000);
+	gpiod_set_value_cansleep(ctx->vci_gpio, 1);
+	usleep_range(2000, 3000);
+
+	/* Bring the lanes to LP-11 before the panel leaves reset */
+	mipi_dsi_dcs_nop_multi(dsi_ctx);
+
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(10000, 11000);
+	usleep_range(5000, 6000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(10000, 11000);
-}
-
-static int rm69220_set_brightness(struct rm69220 *ctx, u16 brightness)
-{
-	u8 cmd[3] = { 0x51, (brightness >> 8) & 0x0f, brightness & 0xff };
-	int ret;
-
-	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, cmd, sizeof(cmd));
-	return ret < 0 ? ret : 0;
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+	msleep(32);
+	ctx->powered = true;
 }
 
 static int rm69220_prepare(struct drm_panel *panel)
 {
 	struct rm69220 *ctx = to_rm69220(panel);
-	static const u8 page0[] = { 0xfe, 0x00 };
-	static const u8 dimming_on[] = { 0x53, 0x28 }; /* BCTRL + Display Dimming */
-	u8 rate_cmd[2] = { 0x2f, ctx->refresh_rate == 120 ? 0x05 : 0x07 };
+	const struct rm69220_variant *variant = ctx->variant;
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u8 rate = rm69220_current_mode(ctx)->rate;
+	bool lit = ctx->powered;
 
-	if (ctx->prepared)
-		return 0;
+	if (lit) {
+		/* Still set up by the bootloader */
+		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, RM69220_RATE, rate);
+	} else {
+		rm69220_power_on(ctx, &dsi_ctx);
+		rm69220_write_table(&dsi_ctx, variant->init, variant->num_init, rate);
+		rm69220_write_table(&dsi_ctx, rm69220_pps, ARRAY_SIZE(rm69220_pps), rate);
+		rm69220_write_table(&dsi_ctx, variant->init_late,
+				    variant->num_init_late, rate);
+	}
 
-	mipi_dsi_generic_write(ctx->dsi, page0, sizeof(page0));
-	mipi_dsi_dcs_write_buffer(ctx->dsi, rate_cmd, sizeof(rate_cmd));
-	mipi_dsi_dcs_exit_sleep_mode(ctx->dsi);
-	msleep(120);
-	mipi_dsi_dcs_set_display_on(ctx->dsi);
-	mipi_dsi_dcs_write_buffer(ctx->dsi, dimming_on, sizeof(dimming_on));
-	rm69220_set_brightness(ctx, backlight_get_brightness(ctx->backlight));
+	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 80);
+	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	/* BCTRL + Display Dimming */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
+	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
 
-	ctx->prepared = true;
-	ctx->enabled = false;
-	return 0;
+	/* Rather keep the bootloader's setup than have no picture at all */
+	if (dsi_ctx.accum_err && !lit)
+		rm69220_power_off(ctx);
+
+	return dsi_ctx.accum_err;
 }
 
 static int rm69220_enable(struct drm_panel *panel)
 {
 	struct rm69220 *ctx = to_rm69220(panel);
 
-	if (ctx->enabled)
-		return 0;
-
+	guard(mutex)(&ctx->lock);
 	ctx->enabled = true;
-	return backlight_enable(ctx->backlight);
+
+	return 0;
 }
 
 static int rm69220_disable(struct drm_panel *panel)
 {
 	struct rm69220 *ctx = to_rm69220(panel);
-	int ret;
 
-	if (!ctx->enabled)
-		return 0;
-
-	ret = backlight_disable(ctx->backlight);
+	guard(mutex)(&ctx->lock);
 	ctx->enabled = false;
-	return ret;
+
+	return 0;
 }
 
 static int rm69220_unprepare(struct drm_panel *panel)
 {
 	struct rm69220 *ctx = to_rm69220(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	if (!ctx->prepared)
-		return 0;
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, ctx->variant->display_off_ms);
+	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, ctx->variant->sleep_in_ms);
 
-	mipi_dsi_dcs_set_display_off(ctx->dsi);
-	msleep(20);
-	/* Keep lk_a rail and sleep state intact across blank/unprepare */
-	ctx->prepared = false;
+	/* Deep standby */
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0xfd);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x84, 0xa5);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85, 0x5a);
+	mipi_dsi_msleep(&dsi_ctx, ctx->variant->standby_ms);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4f, 0x01);
+
+	rm69220_power_off(ctx);
+
 	return 0;
 }
 
@@ -496,40 +348,28 @@ static int rm69220_get_modes(struct drm_panel *panel,
 			     struct drm_connector *connector)
 {
 	struct rm69220 *ctx = to_rm69220(panel);
-	const struct drm_display_mode *modes[2];
-	int i, count = 0;
+	const struct rm69220_variant *variant = ctx->variant;
+	unsigned int i;
 
-	if (ctx->refresh_rate == 120) {
-		modes[0] = ctx->variant->mode_120;
-		modes[1] = ctx->variant->mode_60;
-	} else {
-		modes[0] = ctx->variant->mode_60;
-		modes[1] = ctx->variant->mode_120;
-	}
+	for (i = 0; i < variant->num_modes; i++) {
+		struct drm_display_mode *mode;
 
-	for (i = 0; i < 2; i++) {
-		struct drm_display_mode *m;
-
-		if (!modes[i])
-			continue;
-		m = drm_mode_duplicate(connector->dev, modes[i]);
-		if (!m)
+		mode = drm_mode_duplicate(connector->dev, &variant->modes[i].mode);
+		if (!mode)
 			return -ENOMEM;
-		m->type = DRM_MODE_TYPE_DRIVER;
-		if (i == 0)
-			m->type |= DRM_MODE_TYPE_PREFERRED;
-		drm_mode_set_name(m);
-		drm_mode_probed_add(connector, m);
-		count++;
+
+		if (!i)
+			mode->type |= DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
 	}
 
 	connector->display_info.bpc = 8;
-	if (modes[0]) {
-		connector->display_info.width_mm = modes[0]->width_mm;
-		connector->display_info.height_mm = modes[0]->height_mm;
-	}
+	connector->display_info.width_mm = variant->modes[0].mode.width_mm;
+	connector->display_info.height_mm = variant->modes[0].mode.height_mm;
+	ctx->connector = connector;
 
-	return count;
+	return variant->num_modes;
 }
 
 static const struct drm_panel_funcs rm69220_panel_funcs = {
@@ -540,27 +380,24 @@ static const struct drm_panel_funcs rm69220_panel_funcs = {
 	.get_modes = rm69220_get_modes,
 };
 
-static int rm69220_bl_update_status(struct backlight_device *backlight)
+static int rm69220_bl_update_status(struct backlight_device *bl)
 {
-	struct rm69220 *ctx = bl_get_data(backlight);
-	u16 brightness = backlight_get_brightness(backlight);
-	int ret = 0;
+	struct rm69220 *ctx = bl_get_data(bl);
 
-	mutex_lock(&ctx->lock);
-	if (ctx->prepared)
-		ret = rm69220_set_brightness(ctx, brightness);
-	mutex_unlock(&ctx->lock);
+	guard(mutex)(&ctx->lock);
+	if (!ctx->enabled)
+		return 0;
 
-	return ret;
+	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
+							 backlight_get_brightness(bl));
 }
 
 static const struct backlight_ops rm69220_bl_ops = {
 	.update_status = rm69220_bl_update_status,
 };
 
-static int rm69220_init_dsc(struct rm69220 *ctx)
+static int rm69220_init_dsc(struct drm_dsc_config *dsc)
 {
-	struct drm_dsc_config *dsc = &ctx->dsc;
 	int ret;
 
 	dsc->dsc_version_major = 1;
@@ -571,8 +408,8 @@ static int rm69220_init_dsc(struct rm69220 *ctx)
 	dsc->slice_count = 2;
 	dsc->slice_width = 540;
 	dsc->slice_height = 13;
-	dsc->pic_width = RM69220_WIDTH;
-	dsc->pic_height = RM69220_HEIGHT;
+	dsc->pic_width = 1080;
+	dsc->pic_height = 2392;
 	dsc->bits_per_pixel = 8 << 4;
 	dsc->block_pred_enable = true;
 
@@ -582,31 +419,20 @@ static int rm69220_init_dsc(struct rm69220 *ctx)
 	if (ret)
 		return ret;
 
-	dsc->initial_xmit_delay = 512;
-	dsc->initial_dec_delay = 526;
-	dsc->initial_scale_value = 32;
-	dsc->scale_increment_interval = 313;
-	dsc->scale_decrement_interval = 7;
-	dsc->first_line_bpg_offset = 12;
-	dsc->nfl_bpg_offset = 2048;
-	dsc->slice_bpg_offset = 2003;
-	dsc->initial_offset = 6144;
-	dsc->final_offset = 4336;
-	dsc->slice_chunk_size = 540;
+	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
 
-	return 0;
+	return drm_dsc_compute_rc_parameters(dsc);
 }
 
 static int rm69220_probe(struct mipi_dsi_device *dsi)
 {
-	struct backlight_properties props = {
+	static const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
 		.max_brightness = RM69220_MAX_BRIGHTNESS,
 		.brightness = 1023,
 	};
 	struct device *dev = &dsi->dev;
 	struct rm69220 *ctx;
-	u32 refresh_rate = 60;
 	int ret;
 
 	ctx = devm_drm_panel_alloc(dev, struct rm69220, panel,
@@ -615,40 +441,44 @@ static int rm69220_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
 
-	ctx->variant = of_device_get_match_data(dev);
-	if (!ctx->variant)
-		return -ENODEV;
-
+	ctx->variant = device_get_match_data(dev);
 	ctx->dsi = dsi;
 	mutex_init(&ctx->lock);
 
-	of_property_read_u32(dev->of_node, "raydium,refresh-rate", &refresh_rate);
-	ctx->refresh_rate = refresh_rate == 120 ? 120 : 60;
+	/* The bootloader shows its logo, so the panel is already running */
+	ctx->powered = true;
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->reset_gpio))
-		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio), "Failed to get reset-gpios\n");
+		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
+				     "Failed to get reset GPIO\n");
 
-	ctx->vddi_en_gpio = devm_gpiod_get(dev, "vddi-en", GPIOD_ASIS);
-	if (IS_ERR(ctx->vddi_en_gpio))
-		return dev_err_probe(dev, PTR_ERR(ctx->vddi_en_gpio), "Failed to get vddi-en-gpios\n");
+	ctx->vddi_gpio = devm_gpiod_get(dev, "vddi-en", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->vddi_gpio))
+		return dev_err_probe(dev, PTR_ERR(ctx->vddi_gpio),
+				     "Failed to get vddi-en GPIO\n");
 
-	ctx->dvdd_en_gpio = devm_gpiod_get(dev, "dvdd-en", GPIOD_ASIS);
-	if (IS_ERR(ctx->dvdd_en_gpio))
-		return dev_err_probe(dev, PTR_ERR(ctx->dvdd_en_gpio), "Failed to get dvdd-en-gpios\n");
+	ctx->dvdd_gpio = devm_gpiod_get(dev, "dvdd-en", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->dvdd_gpio))
+		return dev_err_probe(dev, PTR_ERR(ctx->dvdd_gpio),
+				     "Failed to get dvdd-en GPIO\n");
 
-	ctx->vci_en_gpio = devm_gpiod_get(dev, "vci-en", GPIOD_ASIS);
-	if (IS_ERR(ctx->vci_en_gpio))
-		return dev_err_probe(dev, PTR_ERR(ctx->vci_en_gpio), "Failed to get vci-en-gpios\n");
+	ctx->vci_gpio = devm_gpiod_get(dev, "vci-en", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->vci_gpio))
+		return dev_err_probe(dev, PTR_ERR(ctx->vci_gpio),
+				     "Failed to get vci-en GPIO\n");
 
-	ret = rm69220_init_dsc(ctx);
+	ret = rm69220_init_dsc(&ctx->dsc);
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "Failed to set up DSC\n");
 
-	ctx->backlight = devm_backlight_device_register(dev, dev_name(dev), dev,
-							ctx, &rm69220_bl_ops, &props);
-	if (IS_ERR(ctx->backlight))
-		return dev_err_probe(dev, PTR_ERR(ctx->backlight), "Failed to register backlight\n");
+	ctx->panel.backlight = devm_backlight_device_register(dev, dev_name(dev),
+							      dev, ctx,
+							      &rm69220_bl_ops,
+							      &props);
+	if (IS_ERR(ctx->panel.backlight))
+		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
+				     "Failed to register backlight\n");
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
@@ -663,7 +493,7 @@ static int rm69220_probe(struct mipi_dsi_device *dsi)
 	ret = mipi_dsi_attach(dsi);
 	if (ret) {
 		drm_panel_remove(&ctx->panel);
-		return ret;
+		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
 	}
 
 	return 0;
