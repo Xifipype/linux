@@ -487,6 +487,17 @@ config GENERIC_ADC_THERMAL
 	  to this driver. This driver reports the temperature by reading ADC
 	  channel and converts it to temperature based on lookup table.
 
+config FREQ_LIMIT_COOLING
+	tristate "Cooling by fixed frequency limits"
+	depends on THERMAL_OF && CPU_FREQ && PM
+	help
+	  This adds cooling devices whose states are frequency limits from the
+	  device tree, for a CPU cluster or for the GPU. Phones need it when the
+	  limits for the skin temperature are known as frequencies, but the
+	  frequency table comes from the firmware.
+
+	  If built as a module, it will be called freq_limit_cooling.
+
 menu "Qualcomm thermal drivers"
 depends on (ARCH_QCOM && OF) || COMPILE_TEST
 source "drivers/thermal/qcom/Kconfig"
