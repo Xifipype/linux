@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 
 #include "mt6878-afe-common.h"
@@ -186,6 +187,21 @@ static int mt6878_mt6369_init(struct snd_soc_pcm_runtime *rtd)
 	return mt6878_mt6369_mtkaif_calibration(rtd);
 }
 
+/* The AFE drives the bus with 2 x 32 bits, whatever the stream is */
+static int mt6878_i2s_out4_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+					   struct snd_pcm_hw_params *params)
+{
+	struct snd_interval *channels =
+		hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+
+	channels->min = 2;
+	channels->max = 2;
+	snd_mask_none(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT));
+	params_set_format(params, SNDRV_PCM_FORMAT_S32_LE);
+
+	return 0;
+}
+
 static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 	/* front end */
 	{
@@ -215,6 +231,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 			    SND_SOC_DPCM_TRIGGER_PRE},
 		.dynamic = 1,
 		.playback_only = 1,
+		.dpcm_merged_rate = 1,
 		SND_SOC_DAILINK_REG(speaker_playback),
 	},
 	{
@@ -240,6 +257,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 		.no_pcm = 1,
 		.playback_only = 1,
 		.ignore_suspend = 1,
+		.be_hw_params_fixup = mt6878_i2s_out4_hw_params_fixup,
 		SND_SOC_DAILINK_REG(i2s_out4),
 	},
 	{
