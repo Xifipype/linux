@@ -119,6 +119,9 @@ enum {
 /* The firmware crashes when the NVRAM fragments come too fast */
 #define NVRAM_FRAGMENT_DELAY_MS		20
 
+/* Time the system stays awake after a received frame */
+#define MT7921_SOC_RX_WAKE_MS		300
+
 static struct mt7921_soc_dev *to_soc_dev(struct mt792x_dev *dev)
 {
 	return mt7921_soc_dev(dev);
@@ -1423,6 +1426,10 @@ static void mt7921_soc_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 			return;
 	}
 
+	/* Let the network stack and the receiver see the frame before the next sleep */
+	if (q == MT_RXQ_MAIN)
+		pm_wakeup_event(mdev->dev, MT7921_SOC_RX_WAKE_MS);
+
 	mt7921_queue_rx_skb(mdev, q, skb, info);
 }
 
@@ -1520,15 +1527,70 @@ static void mt7921_soc_configure_filter(struct ieee80211_hw *hw,
 	struct mt7921_soc_mc_list *mc = (void *)(unsigned long)multicast;
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 
-	if (*total_flags & FIF_ALLMULTI)
+	if (*total_flags & FIF_ALLMULTI) {
+		kfree(mc);
 		mc = NULL;
+	}
 
 	mt792x_mutex_acquire(dev);
+	kfree(to_soc_dev(dev)->mc);
+	to_soc_dev(dev)->mc = mc;
 	mt7921_soc_set_multicast(dev, mc);
 	mt792x_mutex_release(dev);
 
-	kfree((void *)(unsigned long)multicast);
 	*total_flags &= FIF_ALLMULTI;
+}
+
+/*
+ * The connection stays up while the system sleeps: the firmware runs in the
+ * always powered part of the SoC and its interrupt wakes the system for each
+ * frame. Received frames have to wait until mac80211 is up again.
+ */
+static const struct wiphy_wowlan_support mt7921_soc_wowlan = {
+	.flags = WIPHY_WOWLAN_ANY,
+};
+
+static int mt7921_soc_op_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan)
+{
+	struct mt792x_dev *dev = mt792x_hw_dev(hw);
+	int i;
+
+	cancel_delayed_work_sync(&dev->phy.scan_work);
+	cancel_delayed_work_sync(&dev->mphy.mac_work);
+	cancel_delayed_work_sync(&to_soc_dev(dev)->lp_work);
+	mt76_connac_free_pending_tx_skbs(&dev->pm, NULL);
+
+	mt792x_mutex_acquire(dev);
+	mt7921_soc_set_suspend(dev, true);
+	mt792x_mutex_release(dev);
+
+	mt76_for_each_q_rx(&dev->mt76, i)
+		napi_disable(&dev->mt76.napi[i]);
+
+	return 0;
+}
+
+static int mt7921_soc_op_resume(struct ieee80211_hw *hw)
+{
+	struct mt792x_dev *dev = mt792x_hw_dev(hw);
+	int i;
+
+	mt76_for_each_q_rx(&dev->mt76, i)
+		napi_enable(&dev->mt76.napi[i]);
+
+	mt792x_mutex_acquire(dev);
+	/* Fetch the frames that came in meanwhile */
+	local_bh_disable();
+	mt76_for_each_q_rx(&dev->mt76, i)
+		napi_schedule(&dev->mt76.napi[i]);
+	local_bh_enable();
+	mt7921_soc_set_suspend(dev, false);
+	ieee80211_queue_delayed_work(hw, &dev->mphy.mac_work, MT792x_WATCHDOG_TIME);
+	mt792x_mutex_release(dev);
+
+	schedule_delayed_work(&to_soc_dev(dev)->lp_work, MT7921_SOC_LP_DELAY + 1);
+
+	return 0;
 }
 
 static int mt7921_soc_probe(struct platform_device *pdev)
@@ -1582,6 +1644,7 @@ static int mt7921_soc_probe(struct platform_device *pdev)
 	struct mtk_connsys *cs;
 	struct mt792x_dev *dev;
 	struct mt76_dev *mdev;
+	struct cfg80211_wowlan *wowlan;
 	const char *nvram_name;
 	void __iomem *regs;
 	struct resource *res;
@@ -1636,6 +1699,8 @@ static int mt7921_soc_probe(struct platform_device *pdev)
 	ops->start_ap = mt7921_soc_start_ap;
 	ops->prepare_multicast = mt7921_soc_prepare_multicast;
 	ops->configure_filter = mt7921_soc_configure_filter;
+	ops->suspend = mt7921_soc_op_suspend;
+	ops->resume = mt7921_soc_op_resume;
 
 	mdev = mt76_alloc_device(pdev_dev, sizeof(*sdev), ops, &drv_ops);
 	if (!mdev)
@@ -1718,12 +1783,25 @@ static int mt7921_soc_probe(struct platform_device *pdev)
 	 */
 	dev->mt76.wcid_mask[0] |= GENMASK(3, 1);
 
+	/* Keep the connection by default, as the firmware is running anyway */
+	mt76_hw(dev)->wiphy->wowlan = &mt7921_soc_wowlan;
+	wowlan = kzalloc_obj(*wowlan, GFP_KERNEL);
+	if (wowlan)
+		wowlan->any = true;
+	mt76_hw(dev)->wiphy->wowlan_config = wowlan;
+
 	ret = mt7921_register_device(dev);
-	if (ret)
+	if (ret) {
+		kfree(wowlan);
 		goto err_free_ccif_irq;
+	}
 
 	/* No RX header translation, see mt7921_soc_reg_fixup() */
 	__clear_bit(IEEE80211_HW_SUPPORTS_RX_DECAP_OFFLOAD, mt76_hw(dev)->flags);
+
+	sdev->irq = irq;
+	sdev->ccif_irq = ccif_irq;
+	device_init_wakeup(pdev_dev, true);
 
 	return 0;
 
@@ -1746,13 +1824,70 @@ static void mt7921_soc_remove(struct platform_device *pdev)
 	struct mt76_dev *mdev = platform_get_drvdata(pdev);
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
 	const struct firmware *nvram = to_soc_dev(dev)->nvram;
+	struct mt7921_soc_mc_list *mc;
 
+	device_init_wakeup(&pdev->dev, false);
 	mt7921_soc_unregister_device(dev);
 	set_bit(MT76_REMOVED, &mdev->phy.state);
 	devm_free_irq(&pdev->dev, platform_get_irq(pdev, 0), dev);
+	mc = to_soc_dev(dev)->mc;
 	mt76_free_device(&dev->mt76);
+	kfree(mc);
 	release_firmware(nvram);
 }
+
+static int mt7921_soc_suspend(struct device *device)
+{
+	struct mt76_dev *mdev = dev_get_drvdata(device);
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+	struct mt76_connac_pm *pm = &dev->pm;
+	int err;
+
+	flush_work(&dev->init_work);
+	pm->suspended = true;
+	flush_work(&dev->reset_work);
+	cancel_delayed_work_sync(&pm->ps_work);
+	cancel_work_sync(&pm->wake_work);
+
+	/* The connsys only sleeps while the firmware owns it */
+	if (!test_bit(MT76_STATE_PM, &mdev->phy.state)) {
+		mt76_poll(dev, MT_WFDMA0_GLO_CFG,
+			  MT_WFDMA0_GLO_CFG_TX_DMA_BUSY |
+			  MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 0, 1000);
+		err = mt792x_mcu_fw_pmctrl(dev);
+		/* It cannot be handed over with frames still being sent */
+		if (!err && !test_bit(MT76_STATE_PM, &mdev->phy.state))
+			err = -EBUSY;
+		if (err) {
+			pm->suspended = false;
+			return err;
+		}
+	}
+
+	if (device_may_wakeup(device)) {
+		enable_irq_wake(to_soc_dev(dev)->irq);
+		enable_irq_wake(to_soc_dev(dev)->ccif_irq);
+	}
+
+	return 0;
+}
+
+static int mt7921_soc_resume(struct device *device)
+{
+	struct mt76_dev *mdev = dev_get_drvdata(device);
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+
+	if (device_may_wakeup(device)) {
+		disable_irq_wake(to_soc_dev(dev)->irq);
+		disable_irq_wake(to_soc_dev(dev)->ccif_irq);
+	}
+
+	dev->pm.suspended = false;
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt7921_soc_pm_ops, mt7921_soc_suspend, mt7921_soc_resume);
 
 static const struct of_device_id mt7921_soc_of_match[] = {
 	{ .compatible = "mediatek,mt6878-wifi" },
@@ -1766,6 +1901,7 @@ static struct platform_driver mt7921_soc_driver = {
 	.driver = {
 		.name = KBUILD_MODNAME,
 		.of_match_table = mt7921_soc_of_match,
+		.pm = pm_sleep_ptr(&mt7921_soc_pm_ops),
 	},
 };
 module_platform_driver(mt7921_soc_driver);

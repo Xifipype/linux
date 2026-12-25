@@ -366,14 +366,12 @@ static int mt7921_soc_pm_bss(struct mt792x_dev *dev, struct ieee80211_vif *vif,
  * interface itself, but not reliably: broadcast ARP requests of hosts that
  * do not know the address yet may go unanswered. It is enabled only once the
  * connection is settled and has an IPv4 address, as DHCP replies may be
- * broadcast.
+ * broadcast. While the system sleeps it is always used.
  */
 static unsigned int ps_mdtim;
 module_param(ps_mdtim, uint, 0644);
 MODULE_PARM_DESC(ps_mdtim,
 		 "Low power mode in power save, listen to every n-th DTIM (0: off)");
-
-#define MT7921_SOC_LP_DELAY	(30 * HZ)
 
 static void mt7921_soc_lp_update(struct mt792x_dev *dev, u8 bss_idx)
 {
@@ -389,9 +387,10 @@ static void mt7921_soc_lp_update(struct mt792x_dev *dev, u8 bss_idx)
 	};
 	bool lp;
 
-	lp = ps_mdtim && sbss->connected && !sbss->ap && sbss->ps &&
-	     sbss->has_ip &&
-	     time_after_eq(jiffies, sbss->connected_at + MT7921_SOC_LP_DELAY);
+	lp = sbss->connected && !sbss->ap && sbss->ps && sbss->has_ip &&
+	     (mt7921_soc_dev(dev)->suspended ||
+	      (ps_mdtim && time_after_eq(jiffies, sbss->connected_at +
+						  MT7921_SOC_LP_DELAY)));
 	if (lp == sbss->lp)
 		return;
 
@@ -1299,6 +1298,37 @@ int mt7921_soc_set_multicast(struct mt792x_dev *dev, struct mt7921_soc_mc_list *
 
 	return mt7921_soc_legacy_send(dev, MCU_CE_CMD_LEGACY_SET_RX_FILTER,
 				      filter, sizeof(filter));
+}
+
+/*
+ * Low power mode for the time the system sleeps. Every frame passed on wakes
+ * the system then, so of the multicast groups only those that keep IPv6
+ * working are left: router advertisements and neighbour solicitations.
+ */
+void mt7921_soc_set_suspend(struct mt792x_dev *dev, bool suspend)
+{
+	static const u8 all_nodes[ETH_ALEN] = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
+	static const u8 solicited[] = { 0x33, 0x33, 0xff };
+	struct mt7921_soc_dev *sdev = mt7921_soc_dev(dev);
+	struct mt7921_soc_mc_list *mc = sdev->mc, *sleep = NULL;
+	int i;
+
+	if (suspend && mc && !mc->all)
+		sleep = kzalloc(struct_size(sleep, addr, mc->count + 1), GFP_KERNEL);
+	if (sleep) {
+		memcpy(sleep->addr[sleep->count++], all_nodes, ETH_ALEN);
+		for (i = 0; i < mc->count; i++)
+			if (!memcmp(mc->addr[i], solicited, sizeof(solicited)))
+				memcpy(sleep->addr[sleep->count++], mc->addr[i], ETH_ALEN);
+		mc = sleep;
+	}
+
+	mt7921_soc_set_multicast(dev, mc);
+	kfree(sleep);
+
+	sdev->suspended = suspend;
+	for (i = 0; i < ARRAY_SIZE(sdev->bss); i++)
+		mt7921_soc_lp_update(dev, i);
 }
 
 /* Returns true if the event has been consumed */
