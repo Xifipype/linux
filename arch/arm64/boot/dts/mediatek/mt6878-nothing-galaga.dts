@@ -605,6 +605,10 @@
 	};
 };
 
+&mipi_tx0 {
+	drive-strength-microamp = <4200>;
+};
+
 &mmc1 {
 	pinctrl-names = "default", "state_uhs";
 	pinctrl-0 = <&mmc1_pins_default>;
@@ -1464,18 +1468,15 @@
 	/delete-property/ mediatek,gce-events;
 	pinctrl-names = "default";
 	pinctrl-0 = <&display_pins>;
-	mediatek,data-rate = <884000000>;
-	mediatek,phy-timcon = <0x0d0c080a 0x0f320f28 0x0e1d0100 0x000e0e08>;
-	mediatek,video-timing-wc = <0x008 0x070 0x038>;
 
+	/* U-Boot sets the compatible of the panel the stock bootloader found */
 	panel: panel@0 {
 		compatible = "raydium,rm69220-boe";
 		reg = <0>;
-		reset-gpios = <&pio 90 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 90 GPIO_ACTIVE_LOW>;
 		vddi-en-gpios = <&pio 32 GPIO_ACTIVE_HIGH>;
 		dvdd-en-gpios = <&pio 193 GPIO_ACTIVE_HIGH>;
 		vci-en-gpios = <&pio 194 GPIO_ACTIVE_HIGH>;
-		raydium,refresh-rate = <120>;
 
 		port {
 			panel_in: endpoint {
