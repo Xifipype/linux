@@ -257,6 +257,8 @@ struct mtk_dsi {
 	bool lanes_ready;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
+	/* one command at a time, it stops and restarts the video stream */
+	struct mutex transfer_lock;
 	const struct mtk_dsi_driver_data *driver_data;
 	struct cmdq_client_reg cmdq_reg;
 
@@ -1548,6 +1550,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	u32 dsi_mode;
 	int ret, i;
 
+	mutex_lock(&dsi->transfer_lock);
+
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
 	if (dsi_mode & MODE) {
 		mtk_dsi_stop(dsi);
@@ -1595,14 +1599,16 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	if (recv_cnt)
 		memcpy(msg->rx_buf, src_addr, recv_cnt);
 
-	drm_info(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
-		 recv_cnt, *((u8 *)(msg->tx_buf)));
+	drm_dbg(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
+		recv_cnt, *((u8 *)(msg->tx_buf)));
 
 restore_dsi_mode:
 	if (dsi_mode & MODE) {
 		mtk_dsi_set_mode(dsi);
 		mtk_dsi_start(dsi);
 	}
+
+	mutex_unlock(&dsi->transfer_lock);
 
 	return ret < 0 ? ret : recv_cnt;
 }
@@ -1664,6 +1670,10 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	dsi->host.dev = dev;
 
 	init_waitqueue_head(&dsi->irq_wait_queue);
+
+	ret = devm_mutex_init(dev, &dsi->transfer_lock);
+	if (ret)
+		return ret;
 
 	platform_set_drvdata(pdev, dsi);
 
