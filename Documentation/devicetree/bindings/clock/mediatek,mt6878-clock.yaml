@@ -11,9 +11,9 @@ maintainers:
 
 description:
   The MT6878 exposes several functional clock controllers as syscon register
-  blocks - the top clock generator (topckgen), the PLL controller (apmixedsys)
-  and the I2C "IMP" clock wrappers. Each provides clocks through a
-  '#clock-cells' of 1.
+  blocks - the top clock generator (topckgen), the PLL controller (apmixedsys),
+  the I2C "IMP" clock wrappers and the video decoder and encoder subsystems
+  (vdecsys, vencsys). Each provides clocks through a '#clock-cells' of 1.
 
 properties:
   compatible:
@@ -25,6 +25,8 @@ properties:
           - mediatek,mt6878-imp_iic_wrap-es
           - mediatek,mt6878-imp_iic_wrap-ws
           - mediatek,mt6878-imp_iic_wrap-ess
+          - mediatek,mt6878-vdecsys
+          - mediatek,mt6878-vencsys
       - const: syscon
 
   reg:
