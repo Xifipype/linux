@@ -192,6 +192,7 @@ static struct snd_soc_dai_driver mt6878_memif_dai_driver[] = {
 	MT6878_FE_PLAYBACK_DAI(DL7, MT6878_MEMIF_DL7),
 	MT6878_FE_PLAYBACK_DAI(DL8, MT6878_MEMIF_DL8),
 	MT6878_FE_CAPTURE_DAI(UL9, MT6878_MEMIF_VUL9),
+	MT6878_FE_CAPTURE_DAI(UL1, MT6878_MEMIF_VUL1),
 };
 
 /*
@@ -288,6 +289,7 @@ static const struct mtk_base_memif_data memif_data[MT6878_MEMIF_NUM] = {
 	MT6878_DL_MEMIF(DL7, 7),
 	MT6878_DL_MEMIF(DL8, 8),
 	MT6878_UL_MEMIF(VUL9, 9),
+	MT6878_UL_MEMIF(VUL1, 1),
 };
 
 #define MT6878_AFE_IRQ(_n) \
@@ -316,6 +318,7 @@ static const struct mtk_base_irq_data irq_data[MT6878_IRQ_NUM] = {
 	MT6878_AFE_IRQ(7),
 	MT6878_AFE_IRQ(8),
 	MT6878_AFE_IRQ(9),
+	MT6878_AFE_IRQ(10),
 };
 
 static const int memif_irq_usage[MT6878_MEMIF_NUM] = {
@@ -329,6 +332,7 @@ static const int memif_irq_usage[MT6878_MEMIF_NUM] = {
 	[MT6878_MEMIF_DL7] = MT6878_IRQ_7,
 	[MT6878_MEMIF_DL8] = MT6878_IRQ_8,
 	[MT6878_MEMIF_VUL9] = MT6878_IRQ_9,
+	[MT6878_MEMIF_VUL1] = MT6878_IRQ_10,
 };
 
 static bool mt6878_afe_volatile_reg(struct device *dev, unsigned int reg)
@@ -349,6 +353,8 @@ static bool mt6878_afe_volatile_reg(struct device *dev, unsigned int reg)
 	    ((reg - AFE_DL_CUR_MSB(0)) % AFE_DL_BLOCK_STRIDE) <= 4)
 		return true;
 	if (reg == AFE_VUL_CUR_MSB(9) || reg == AFE_VUL_CUR(9))
+		return true;
+	if (reg == AFE_VUL_CUR_MSB(1) || reg == AFE_VUL_CUR(1))
 		return true;
 
 	/* monitors */
