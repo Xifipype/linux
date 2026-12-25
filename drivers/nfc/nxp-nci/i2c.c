@@ -41,6 +41,11 @@ struct nxp_nci_i2c_phy {
 			 * < 0 if hardware error occurred (e.g. i2c err)
 			 * and prevents normal operation.
 			 */
+
+	/* Tsingteng THN31 only */
+	bool thn31;
+	struct nci_ctrl_hdr hdr;	/* waits for its payload if plen != 0 */
+	unsigned long last_xfer;	/* in jiffies, to know if it sleeps */
 };
 
 static int nxp_nci_i2c_set_mode(void *phy_id,
@@ -50,12 +55,37 @@ static int nxp_nci_i2c_set_mode(void *phy_id,
 
 	gpiod_set_value_cansleep(phy->gpiod_fw, (mode == NXP_NCI_MODE_FW) ? 1 : 0);
 	gpiod_set_value_cansleep(phy->gpiod_en, (mode != NXP_NCI_MODE_COLD) ? 1 : 0);
-	usleep_range(10000, 15000);
+	if (phy->thn31)
+		usleep_range(20000, 25000);
+	else
+		usleep_range(10000, 15000);
 
-	if (mode == NXP_NCI_MODE_COLD)
+	if (mode == NXP_NCI_MODE_COLD) {
 		phy->hard_fault = 0;
+		phy->hdr.plen = 0;
+	}
+	phy->last_xfer = jiffies;
 
 	return 0;
+}
+
+/* The THN31 falls asleep when the bus is idle, a dummy byte wakes it up */
+static void nxp_nci_i2c_thn31_wake(struct nxp_nci_i2c_phy *phy)
+{
+	unsigned long wake = phy->last_xfer + msecs_to_jiffies(1500);
+	const char dummy = 0;
+	int i, r;
+
+	phy->last_xfer = jiffies;
+	if (time_before(phy->last_xfer, wake))
+		return;
+
+	for (i = 0; i < 2; i++) {
+		r = i2c_master_send(phy->i2c_dev, &dummy, 1);
+		usleep_range(5000, 5100);
+		if (r == 1)
+			break;
+	}
 }
 
 static int nxp_nci_i2c_write(void *phy_id, struct sk_buff *skb)
@@ -66,6 +96,9 @@ static int nxp_nci_i2c_write(void *phy_id, struct sk_buff *skb)
 
 	if (phy->hard_fault != 0)
 		return phy->hard_fault;
+
+	if (phy->thn31)
+		nxp_nci_i2c_thn31_wake(phy);
 
 	r = i2c_master_send(client, skb->data, skb->len);
 	if (r < 0) {
@@ -187,6 +220,54 @@ nci_read_exit:
 	return r;
 }
 
+/*
+ * The THN31 signals the header and the payload of a frame with the interrupt
+ * line separately. A payload of one byte has to be read as two.
+ */
+static int nxp_nci_i2c_thn31_read(struct nxp_nci_i2c_phy *phy,
+				  struct sk_buff **skb)
+{
+	struct i2c_client *client = phy->i2c_dev;
+	struct nci_ctrl_hdr *hdr = &phy->hdr;
+	int len, r;
+
+	if (!hdr->plen) {
+		r = i2c_master_recv(client, (u8 *)hdr, NCI_CTRL_HDR_SIZE);
+		if (r != NCI_CTRL_HDR_SIZE) {
+			hdr->plen = 0;
+			return r < 0 ? r : -EBADMSG;
+		}
+
+		phy->last_xfer = jiffies;
+		if (hdr->plen)
+			return -ENXIO;	/* the next interrupt brings the payload */
+	}
+
+	len = hdr->plen == 1 ? 2 : hdr->plen;
+
+	*skb = alloc_skb(NCI_CTRL_HDR_SIZE + len, GFP_KERNEL);
+	if (!*skb)
+		return -ENOMEM;
+
+	skb_put_data(*skb, hdr, NCI_CTRL_HDR_SIZE);
+
+	if (len) {
+		r = i2c_master_recv(client, skb_put(*skb, len), len);
+		if (r != len) {
+			kfree_skb(*skb);
+			if (r != -ENXIO)
+				hdr->plen = 0;
+			return r < 0 ? r : -EBADMSG;
+		}
+
+		skb_trim(*skb, NCI_CTRL_HDR_SIZE + hdr->plen);
+		hdr->plen = 0;
+		phy->last_xfer = jiffies;
+	}
+
+	return 0;
+}
+
 static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 {
 	struct nxp_nci_i2c_phy *phy = phy_id;
@@ -216,7 +297,8 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 
 	switch (info->mode) {
 	case NXP_NCI_MODE_NCI:
-		r = nxp_nci_i2c_nci_read(phy, &skb);
+		r = phy->thn31 ? nxp_nci_i2c_thn31_read(phy, &skb) :
+				 nxp_nci_i2c_nci_read(phy, &skb);
 		break;
 	case NXP_NCI_MODE_FW:
 		r = nxp_nci_i2c_fw_read(phy, &skb);
@@ -290,6 +372,7 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	phy->i2c_dev = client;
+	phy->thn31 = device_is_compatible(dev, "tms,thn31");
 	i2c_set_clientdata(client, phy);
 
 	r = devm_acpi_dev_add_driver_gpios(dev, acpi_nxp_nci_gpios);
@@ -309,7 +392,7 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 	}
 
 	r = nxp_nci_probe(phy, &client->dev, &i2c_phy_ops,
-			  NXP_NCI_I2C_MAX_PAYLOAD, &phy->ndev);
+			  NXP_NCI_I2C_MAX_PAYLOAD, phy->thn31, &phy->ndev);
 	if (r < 0)
 		return r;
 
@@ -356,6 +439,7 @@ MODULE_DEVICE_TABLE(i2c, nxp_nci_i2c_id_table);
 
 static const struct of_device_id of_nxp_nci_i2c_match[] = {
 	{ .compatible = "nxp,nxp-nci-i2c", },
+	{ .compatible = "tms,thn31", },
 	{}
 };
 MODULE_DEVICE_TABLE(of, of_nxp_nci_i2c_match);
