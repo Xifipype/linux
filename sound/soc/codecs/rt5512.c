@@ -61,7 +61,7 @@ static const struct regmap_config rt5512_regmap_config = {
  * the boost stage comes out of reset unconfigured.
  */
 static const struct reg_sequence rt5512_init_regs[] = {
-	{ 0x69, 0x0002 }, { 0x68, 0x000d }, { 0x6c, 0x0010 }, { 0x6d, 0x0008 },
+	{ 0x69, 0x0002 }, { 0x68, 0x000c }, { 0x6c, 0x0010 }, { 0x6d, 0x0008 },
 	{ 0x30, 0x0002 }, { 0xa7, 0x0a84 }, { 0x20, 0x00a2 }, { 0x8b, 0x0040 },
 	/* boost efficiency */
 	{ 0xad, 0x40f7 }, { 0x41, 0x0028 }, { 0x49, 0x0495 },
@@ -117,20 +117,19 @@ static int rt5512_classd_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		mdelay(11);
 		/* charge pump off, disable UVP while ramping */
 		ret |= snd_soc_component_update_bits(comp, 0xb5, 0xf9fc, 0xf9fc);
-		mdelay(2);
+		mdelay(11);
 		/* boost mode */
 		ret |= snd_soc_component_update_bits(comp, 0x40, 0x0003,
 						     rt5512->bst_mode);
-		ret |= snd_soc_component_update_bits(comp, 0x98, 0x0700, 0x0100);
 		mdelay(2);
+		ret |= snd_soc_component_update_bits(comp, 0x98, 0x0700, 0x0100);
 		/* charge pump enable */
 		ret |= snd_soc_component_update_bits(comp, 0xb5, 0x0001, 0x0001);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
-		mdelay(15);
+		mdelay(2);
 		ret |= snd_soc_component_update_bits(comp, 0x98, 0x0200, 0x0200);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
