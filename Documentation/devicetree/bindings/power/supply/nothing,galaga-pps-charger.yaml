@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/nothing,galaga-pps-charger.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: USB PD PPS fast charging of the Nothing CMF Phone 2 Pro
+
+maintainers:
+  - Sebastian Reichel <sre@kernel.org>
+
+description:
+  The battery is charged either by the main charger or, from a USB PD source with
+  a programmable supply (PPS), by a charge pump that is connected to the same
+  VBUS. This node tells which devices take part in that.
+
+properties:
+  compatible:
+    const: nothing,galaga-pps-charger
+
+  charge-pumps:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 3
+    items:
+      maxItems: 1
+    description: The charge pumps the board can have. One of them is fitted.
+
+  main-charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The switching charger on the same VBUS.
+
+  fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The fuel gauge of the battery.
+
+  usb-source:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The Type-C port controller that negotiates with the source.
+
+  io-channels:
+    items:
+      - description: system voltage
+      - description: VBUS voltage at the main charger
+
+  io-channel-names:
+    items:
+      - const: vsys
+      - const: vbus
+
+required:
+  - compatible
+  - charge-pumps
+  - main-charger
+  - fuel-gauge
+  - usb-source
+  - io-channels
+  - io-channel-names
+
+additionalProperties: false
+
+examples:
+  - |
+    pps-charger {
+      compatible = "nothing,galaga-pps-charger";
+      charge-pumps = <&sc8541>, <&nu2115>, <&sgm41606s>;
+      main-charger = <&mt6375_charger>;
+      fuel-gauge = <&mt6375_gauge>;
+      usb-source = <&mt6375_tcpc>;
+      io-channels = <&mt6375_adc 3>, <&mt6375_adc 1>;
+      io-channel-names = "vsys", "vbus";
+    };
