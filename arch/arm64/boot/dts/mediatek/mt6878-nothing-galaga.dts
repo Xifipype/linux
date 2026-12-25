@@ -8,6 +8,7 @@
 /dts-v1/;
 #include "mt6878.dtsi"
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/iio/adc/mediatek,mt6363-auxadc.h>
 #include <dt-bindings/iio/adc/mediatek,mt6375_adc.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
@@ -20,6 +21,42 @@
 #include <dt-bindings/thermal/mediatek,lvts-thermal.h>
 #include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/usb/pd.h>
+
+/*
+ * The same kind of 100 kOhm thermistor sits all over the board: with 100 kOhm
+ * to 1.84 V at the MT6363, in millivolts, and at the MT6685, in ohms.
+ */
+#define BOARD_NTC_MILLIVOLTS \
+	<(-40000) 1799>, <(-37000) 1790>, <(-36000) 1786>, <(-35000) 1783>, \
+	<(-34000) 1779>, <(-33000) 1774>, <(-32000) 1770>, <(-28000) 1750>, \
+	<(-26000) 1738>, <(-22000) 1710>, <(-19000) 1685>, <(-16000) 1657>, \
+	<(-12000) 1613>, <(-7000) 1548>, <(-3000) 1488>, <2000 1403>, \
+	<7000 1308>, <15000 1140>, <29000 834>, <37000 674>, \
+	<43000 567>, <47000 503>, <52000 431>, <57000 368>, \
+	<61000 324>, <65000 285>, <69000 250>, <73000 220>, \
+	<77000 193>, <80000 175>, <82000 165>, <84000 154>, \
+	<85000 149>, <86000 145>, <87000 140>, <93000 116>, \
+	<94000 113>, <95000 109>, <97000 103>, <98000 99>, \
+	<100000 93>, <101000 91>, <103000 85>, <104000 83>, \
+	<105000 80>, <107000 76>, <108000 73>, <114000 61>, \
+	<115000 60>, <117000 56>, <118000 55>, <119000 53>, \
+	<120000 52>, <121000 50>, <122000 49>, <123000 47>, \
+	<125000 45>
+
+#define BOARD_NTC_OHMS \
+	<(-40000) 4429000>, <(-37000) 3576000>, <(-34000) 2901000>, <(-31000) 2364000>, \
+	<(-28000) 1934800>, <(-25000) 1590200>, <(-22000) 1311800>, <(-19000) 1086500>, \
+	<(-16000) 903260>, <(-13000) 753729>, <(-10000) 631200>, <(-7000) 530284>, \
+	<(-4000) 447045>, <(-1000) 378149>, <2000 320833>, <5000 273021>, \
+	<8000 233024>, <11000 199458>, <14000 171202>, <17000 147341>, \
+	<20000 127138>, <23000 109989>, <26000 95389>, <29000 82948>, \
+	<32000 72299>, <35000 63161>, <39000 52929>, <43000 44528>, \
+	<47000 37598>, <51000 31859>, <55000 27085>, <59000 23102>, \
+	<63000 19767>, <67000 16967>, <71000 14608>, <75000 12609>, \
+	<79000 10919>, <83000 9479>, <87000 8252>, <91000 7202>, \
+	<95000 6304>, <99000 5528>, <103000 4860>, <107000 4284>, \
+	<111000 3784>, <115000 3349>, <119000 2973>, <123000 2642>, \
+	<125000 2493>
 
 /* Replace mt6878.dtsi carveouts with Galaga's exact stock LK memory map */
 /delete-node/ &{/reserved-memory};
@@ -575,6 +612,172 @@
 			polling-delay-passive = <0>;
 			thermal-sensors = <&usb_port_ntc>;
 		};
+
+		board-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&board_ntc>;
+		};
+
+		flash-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&flash_ntc>;
+		};
+
+		wifi-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&wifi_ntc>;
+		};
+
+		camera-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&camera_ntc>;
+		};
+
+		usb-board-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&usb_board_ntc>;
+		};
+
+		charger-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&charger_ntc>;
+		};
+
+		ltepa-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&ltepa_ntc>;
+		};
+
+		nrpa-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&nrpa_ntc>;
+		};
+
+		ap-ntc-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&ap_ntc>;
+
+			trips {
+				ap_ntc_warm: trip-warm {
+					temperature = <56000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				ap_ntc_hot: trip-hot {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&ap_ntc_warm>;
+					cooling-device = <&cpu_big_limit 3 3>;
+				};
+
+				map1 {
+					trip = <&ap_ntc_hot>;
+					cooling-device = <&cpu_big_limit 4 4>;
+				};
+			};
+		};
+
+		skin-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <5000>;
+			thermal-sensors = <&skin>;
+
+			trips {
+				skin_39: trip-39 {
+					temperature = <39000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_41: trip-41 {
+					temperature = <41000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_43: trip-43 {
+					temperature = <43000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_45: trip-45 {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_48: trip-48 {
+					temperature = <48000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_50: trip-50 {
+					temperature = <50000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <63000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&skin_39>;
+					cooling-device = <&cpu_little_limit 1 1>;
+				};
+
+				map1 {
+					trip = <&skin_41>;
+					cooling-device = <&cpu_little_limit 2 2>,
+							 <&cpu_big_limit 1 1>;
+				};
+
+				map2 {
+					trip = <&skin_43>;
+					cooling-device = <&cpu_little_limit 3 3>;
+				};
+
+				map3 {
+					trip = <&skin_45>;
+					cooling-device = <&cpu_big_limit 2 2>;
+				};
+
+				map4 {
+					trip = <&skin_48>;
+					cooling-device = <&cpu_little_limit 4 4>,
+							 <&cpu_big_limit 3 3>;
+				};
+
+				map5 {
+					trip = <&skin_50>;
+					cooling-device = <&cpu_little_limit 5 5>,
+							 <&cpu_big_limit 4 4>,
+							 <&gpu_limit 1 1>;
+				};
+			};
+		};
 	};
 
 	battery_ntc: thermistor {
@@ -593,6 +796,117 @@
 		pullup-ohm = <3900>;
 		pulldown-ohm = <0>;
 		#thermal-sensor-cells = <0>;
+	};
+
+	board_ntc: thermistor-board {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN1>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	flash_ntc: thermistor-flash {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN2>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	wifi_ntc: thermistor-wifi {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN3>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	camera_ntc: thermistor-camera {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN4>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	usb_board_ntc: thermistor-usb-board {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN5>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	charger_ntc: thermistor-charger {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN7>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	ap_ntc: thermistor-ap-ntc {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&tia 2>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_OHMS;
+	};
+
+	ltepa_ntc: thermistor-ltepa {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&tia 3>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_OHMS;
+	};
+
+	nrpa_ntc: thermistor-nrpa {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&tia 4>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_OHMS;
+	};
+
+	skin: skin {
+		compatible = "nothing,galaga-skin-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&board_ntc>, <&wifi_ntc>, <&camera_ntc>,
+			      <&charger_ntc>, <&ap_ntc>, <&nrpa_ntc>;
+		io-channel-names = "board", "wifi", "camera",
+				   "charger", "ap", "nrpa";
+	};
+
+	cpu_little_limit: cpu-little-limit {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu0>;
+		limits-hz = <1900000000 1800000000 1600000000 1400000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	cpu_big_limit: cpu-big-limit {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu4>;
+		limits-hz = <2300000000 2000000000 1700000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	gpu_limit: gpu-limit {
+		compatible = "frequency-limit-cooling";
+		device = <&gpu>;
+		limits-hz = <700000000>;
+		#cooling-cells = <2>;
 	};
 
 	pps-charger {
@@ -981,6 +1295,12 @@
 			};
 		};
 
+		mt6363_adc: adc@1000 {
+			compatible = "mediatek,mt6363-auxadc";
+			reg = <0x1000>;
+			#io-channel-cells = <1>;
+		};
+
 		regulators@30 {
 			compatible = "mediatek,mt6363-regulator";
 			reg = <0x30>;
@@ -1367,6 +1687,13 @@
 		reg = <0x13ff0000 0x1000>;
 		interrupts = <GIC_SPI 277 IRQ_TYPE_LEVEL_HIGH 0>;
 		#thermal-sensor-cells = <1>;
+	};
+
+	/* The MT6685 measures these thermistors, and the SoC fetches the values */
+	tia: adc@1c013120 {
+		compatible = "mediatek,mt6878-tia";
+		reg = <0x1c013120 0x14>;
+		#io-channel-cells = <1>;
 	};
 
 	scp: scp@1c400000 {
