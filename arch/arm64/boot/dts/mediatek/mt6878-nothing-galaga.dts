@@ -1597,6 +1597,13 @@
 			};
 		};
 	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
+	};
 };
 
 &i2c4 {
@@ -1627,6 +1634,13 @@
 				link-frequencies = /bits/ 64 <350400000 724800000>;
 			};
 		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
 	};
 };
 
@@ -1660,6 +1674,13 @@
 				link-frequencies = /bits/ 64 <336000000>;
 			};
 		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
 	};
 };
 
@@ -1701,6 +1722,13 @@
 				link-frequencies = /bits/ 64 <951000000 675000000>;
 			};
 		};
+	};
+
+	eeprom@58 {
+		compatible = "atmel,24c128";
+		reg = <0x58>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
 	};
 };
 
