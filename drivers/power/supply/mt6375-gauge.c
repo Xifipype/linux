@@ -39,11 +39,15 @@
 #define MT6375_FGADC_CAR_SIZE		4
 #define MT6375_FGADC_CHARGE_LSB_NAH	85
 
-/*
- * The charge and current LSBs hold for a 1 mOhm sense resistor (the gain
- * error selection the bootloader programs); scale them for the one mounted.
- */
 #define MT6375_GAUGE_DEFAULT_SHUNT_UOHM	1000
+
+/*
+ * The bootloader loads the gain error for the sense resistor that it expects.
+ * The charge and current LSBs hold for that one; scale them for the one
+ * mounted.
+ */
+#define MT6375_REG_FGADC_ANA_ELR4	0x263
+#define MT6375_FG_GAINERR_SEL_MASK	GENMASK(1, 0)
 
 /*
  * The accumulator is latched for a consistent read: set SW_READ_PRE, wait for
@@ -91,6 +95,7 @@ struct mt6375_gauge_data {
 	struct power_supply *chg_psy;
 	struct thermal_zone_device *tz;
 	u32 shunt_uohm;
+	u32 gain_uohm;	/* sense resistor for which the LSBs hold */
 
 	/* Serialises the coulomb-counter latch-read-release sequence. */
 	struct mutex car_lock;
@@ -273,7 +278,7 @@ static int mt6375_gauge_read_charge(struct mt6375_gauge_data *ddata, s64 *uah)
 		lsb = mag;				/* charging */
 
 	*uah = div_s64(lsb * MT6375_FGADC_CHARGE_LSB_NAH *
-		       MT6375_GAUGE_DEFAULT_SHUNT_UOHM, 1000 * ddata->shunt_uohm);
+		       ddata->gain_uohm, 1000 * ddata->shunt_uohm);
 	return 0;
 }
 
@@ -303,7 +308,7 @@ static int mt6375_gauge_get_current(struct mt6375_gauge_data *ddata, int *uA)
 		raw -= U16_MAX;
 
 	*uA = div_s64((s64)raw * MT6375_FGADC_CUR_LSB_NA *
-		      MT6375_GAUGE_DEFAULT_SHUNT_UOHM, 1000 * ddata->shunt_uohm);
+		      ddata->gain_uohm, 1000 * ddata->shunt_uohm);
 	return 0;
 }
 
@@ -540,6 +545,25 @@ static const struct power_supply_desc mt6375_gauge_psy_desc = {
 	.no_thermal	= true,
 };
 
+static int mt6375_gauge_init_gain(struct mt6375_gauge_data *ddata)
+{
+	static const u32 gain_uohm[] = { 5000, 2000, 1000, 500 };
+	u32 sel;
+	int ret;
+
+	ret = regmap_read(ddata->regmap, MT6375_REG_FGADC_ANA_ELR4, &sel);
+	if (ret)
+		return ret;
+
+	sel &= MT6375_FG_GAINERR_SEL_MASK;
+	ddata->gain_uohm = gain_uohm[sel];
+	/* With the gain error for 2 mOhm, the bootloader leaves this at 0 */
+	if (!sel && ddata->shunt_uohm == 2000)
+		ddata->gain_uohm = 2000;
+
+	return 0;
+}
+
 static int mt6375_gauge_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -563,6 +587,9 @@ static int mt6375_gauge_probe(struct platform_device *pdev)
 				 &ddata->shunt_uohm);
 	if (!ddata->shunt_uohm)
 		return dev_err_probe(dev, -EINVAL, "Invalid sense resistor\n");
+	ret = mt6375_gauge_init_gain(ddata);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to read the gain\n");
 
 	ddata->vbat_chan = devm_iio_channel_get(dev, "vbat");
 	if (IS_ERR(ddata->vbat_chan))
