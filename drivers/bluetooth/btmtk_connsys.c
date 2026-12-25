@@ -785,6 +785,7 @@ static void btmtk_rx_bytes(struct btmtk_connsys *bt, const u8 *buf, u32 len)
 			if (type == H4_EVT)
 				btmtk_fixup_event(bt->rx_skb);
 			pm_wakeup_event(bt->dev, RX_WAKE_MS);
+			bt->hdev->stat.byte_rx += bt->rx_skb->len;
 			hci_recv_frame(bt->hdev, bt->rx_skb);
 		}
 		bt->rx_skb = NULL;
@@ -1087,6 +1088,7 @@ static int btmtk_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 		return ret;
 	}
 
+	hdev->stat.byte_tx += skb->len;
 	switch (hci_skb_pkt_type(skb)) {
 	case H4_CMD:
 		hdev->stat.cmd_tx++;
