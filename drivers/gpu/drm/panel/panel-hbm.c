@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * High brightness mode for the OLED panels of the Nothing CMF Phone 2 Pro
+ * High brightness modes for the OLED panels of the Nothing CMF Phone 2 Pro
+ *
+ * The whole panel:
  *
  * Above their normal maximum the panels are readable in sunlight, but they
  * age and heat up quickly. User space asks for such a level with the
@@ -10,10 +12,17 @@
  * there is no high brightness mode.
  *
  * All limits are the ones that Android uses on this phone.
+ *
+ * A spot for the optical fingerprint sensor below the panel:
+ *
+ * The panel draws it by itself on top of the picture, with a brightness of
+ * its own. User space switches it with an LED. It goes off after a short time
+ * even if user space does not ask for that.
  */
 
 #include <linux/backlight.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/devm-helpers.h>
 #include <linux/export.h>
@@ -24,12 +33,22 @@
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
 
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_modeset_lock.h>
+
 #include "panel-hbm.h"
 
 #define PANEL_HBM_MAX_LEVEL	4094
 #define PANEL_HBM_TIME_MS	(300 * MSEC_PER_SEC)
 /* No window of 1800 s has more than the time above in it */
 #define PANEL_HBM_REST_MS	(1500 * MSEC_PER_SEC)
+
+#define PANEL_SPOT_TIME_MS	(3 * MSEC_PER_SEC)
+/* The rest of the current frame and a whole one, at 120 Hz */
+#define PANEL_SPOT_FRAMES_US	(2 * USEC_PER_SEC / 120)
 
 /* Highest level for each state of the cooling device */
 static const u16 panel_hbm_limits[] = {
@@ -190,5 +209,88 @@ int devm_panel_hbm_init(struct device *dev, struct panel_hbm *hbm,
 }
 EXPORT_SYMBOL_GPL(devm_panel_hbm_init);
 
-MODULE_DESCRIPTION("High brightness mode for OLED panels");
+/* An idle panel runs slower, any commit brings it back to its normal rate */
+static int panel_spot_leave_idle(struct drm_device *drm)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_commit *state;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	state = drm_atomic_helper_duplicate_state(drm, &ctx);
+	if (IS_ERR(state)) {
+		ret = PTR_ERR(state);
+	} else {
+		ret = drm_atomic_helper_commit_duplicated_state(state, &ctx);
+		drm_atomic_commit_put(state);
+	}
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+
+	return ret;
+}
+
+static int panel_spot_led_set(struct led_classdev *led, enum led_brightness value)
+{
+	struct panel_spot *spot = container_of(led, struct panel_spot, led);
+	int ret;
+
+	if (!value)
+		return spot->set(spot, false);
+
+	/* Asking again does not make it last longer */
+	if (spot->on)
+		return 0;
+
+	/* From here on it goes off, whatever happens */
+	mod_delayed_work(system_percpu_wq, &spot->off_work,
+			 msecs_to_jiffies(PANEL_SPOT_TIME_MS));
+
+	ret = spot->set(spot, true);
+	if (ret == -EAGAIN)
+		ret = panel_spot_leave_idle(spot->connector->dev) ?:
+		      spot->set(spot, true);
+	if (ret) {
+		spot->set(spot, false);
+		return ret;
+	}
+
+	/* The sensor takes its picture as soon as this returns */
+	fsleep(PANEL_SPOT_FRAMES_US);
+
+	return 0;
+}
+
+static enum led_brightness panel_spot_led_get(struct led_classdev *led)
+{
+	return container_of(led, struct panel_spot, led)->on;
+}
+
+static void panel_spot_off(struct work_struct *work)
+{
+	struct panel_spot *spot = container_of(work, struct panel_spot,
+					       off_work.work);
+
+	if (spot->set(spot, false))
+		mod_delayed_work(system_percpu_wq, &spot->off_work,
+				 msecs_to_jiffies(100));
+}
+
+int devm_panel_spot_init(struct device *dev, struct panel_spot *spot)
+{
+	int ret;
+
+	ret = devm_delayed_work_autocancel(dev, &spot->off_work, panel_spot_off);
+	if (ret)
+		return ret;
+
+	spot->led.name = "panel:fingerprint";
+	spot->led.max_brightness = 1;
+	spot->led.brightness_set_blocking = panel_spot_led_set;
+	spot->led.brightness_get = panel_spot_led_get;
+
+	return devm_led_classdev_register(dev, &spot->led);
+}
+EXPORT_SYMBOL_GPL(devm_panel_spot_init);
+
+MODULE_DESCRIPTION("High brightness modes for OLED panels");
 MODULE_LICENSE("GPL");

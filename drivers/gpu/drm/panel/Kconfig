@@ -143,6 +143,7 @@ config DRM_PANEL_ESWIN_EPD8820
 	depends on OF
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
+	depends on LEDS_CLASS
 	depends on THERMAL || !THERMAL
 	select DRM_DISPLAY_DSC_HELPER
 	select DRM_DISPLAY_HELPER
@@ -157,7 +158,9 @@ config DRM_PANEL_ESWIN_EPD8820
 config DRM_PANEL_HBM
 	tristate
 	depends on BACKLIGHT_CLASS_DEVICE
+	depends on LEDS_CLASS
 	depends on THERMAL || !THERMAL
+	select DRM_KMS_HELPER
 
 config DRM_PANEL_FEIXIN_K101_IM2BA02
 	tristate "Feixin K101 IM2BA02 panel"
@@ -786,6 +789,7 @@ config DRM_PANEL_RAYDIUM_RM69220
 	depends on OF
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
+	depends on LEDS_CLASS
 	depends on THERMAL || !THERMAL
 	select DRM_DISPLAY_DSC_HELPER
 	select DRM_PANEL_HBM

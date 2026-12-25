@@ -38,7 +38,11 @@
 /* Refresh rate register on page 0, the value depends on the panel vendor */
 #define RM69220_RATE		0x2f
 
-/* Index of the 60 Hz mode of all variants */
+/* Light for the fingerprint sensor, on page 0 */
+#define RM69220_SPOT		0x83
+
+/* Index of the 120 Hz and 60 Hz modes of all variants */
+#define RM69220_120HZ		0
 #define RM69220_60HZ		2
 
 struct rm69220_mode {
@@ -59,6 +63,7 @@ struct rm69220_variant {
 	unsigned int sleep_in_ms;
 	unsigned int standby_ms;
 	u16 low_power_brightness[3];
+	u8 spot_rate;
 	bool check;
 };
 
@@ -67,12 +72,14 @@ struct rm69220 {
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
 	struct panel_hbm hbm;
+	struct panel_spot spot;
 	struct drm_connector *connector;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *vddi_gpio;
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *vci_gpio;
 	const struct rm69220_variant *variant;
+	const struct rm69220_mode *mode;	/* the one that is running */
 	struct mutex lock;	/* protects the state against updates while it runs */
 	bool enabled;
 	bool powered;
@@ -204,6 +211,7 @@ static const struct rm69220_variant rm69220_boe_variant = {
 	.display_off_ms = 16,
 	.standby_ms = 100,
 	.low_power_brightness = { 0x003, 0xb2e, 0xfff },
+	.spot_rate = 0x07,
 	.check = true,
 };
 
@@ -218,6 +226,7 @@ static const struct rm69220_variant rm69220_vxn_variant = {
 	.display_off_ms = 120,
 	.sleep_in_ms = 16,
 	.low_power_brightness = { 0x155, 0x7ff, 0xffe },
+	.spot_rate = 0x00,
 };
 
 static void rm69220_write_table(struct mipi_dsi_multi_context *dsi_ctx,
@@ -274,6 +283,7 @@ static void rm69220_power_off(struct rm69220 *ctx)
 	gpiod_set_value_cansleep(ctx->vddi_gpio, 0);
 	ctx->powered = false;
 	ctx->low_power = false;
+	ctx->spot.on = false;
 }
 
 static void rm69220_power_on(struct rm69220 *ctx,
@@ -337,6 +347,44 @@ static void rm69220_set_low_power(struct rm69220 *ctx,
 		ctx->low_power = on;
 }
 
+/* The panel has a setting of its own for 120 Hz with the spot */
+static int rm69220_set_spot(struct rm69220 *ctx, bool on)
+{
+	const struct rm69220_mode *mode = &ctx->variant->modes[RM69220_120HZ];
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	/* It goes off together with the panel */
+	if (!ctx->enabled)
+		return on ? -ENODEV : 0;
+	if (on == ctx->spot.on)
+		return 0;
+	if (on && ctx->mode != mode)
+		return -EAGAIN;
+
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+	if (on) {
+		ctx->spot.on = true;
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, RM69220_RATE,
+						 ctx->variant->spot_rate);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, RM69220_SPOT, 0x01);
+	} else {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, RM69220_SPOT, 0x00);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, RM69220_RATE, mode->rate);
+		if (!dsi_ctx.accum_err)
+			ctx->spot.on = false;
+	}
+
+	return dsi_ctx.accum_err;
+}
+
+static int rm69220_spot_set(struct panel_spot *spot, bool on)
+{
+	struct rm69220 *ctx = container_of(spot, struct rm69220, spot);
+
+	guard(mutex)(&ctx->lock);
+	return rm69220_set_spot(ctx, on);
+}
+
 static int rm69220_prepare(struct drm_panel *panel)
 {
 	struct rm69220 *ctx = to_rm69220(panel);
@@ -365,6 +413,7 @@ static int rm69220_prepare(struct drm_panel *panel)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
 	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
 	rm69220_set_low_power(ctx, &dsi_ctx, mode->low_power);
+	ctx->mode = mode;
 
 	/* Rather keep the bootloader's setup than have no picture at all */
 	if (dsi_ctx.accum_err && !lit)
@@ -441,6 +490,7 @@ static int rm69220_get_modes(struct drm_panel *panel,
 	connector->display_info.width_mm = variant->modes[0].mode.width_mm;
 	connector->display_info.height_mm = variant->modes[0].mode.height_mm;
 	ctx->connector = connector;
+	ctx->spot.connector = connector;
 
 	return variant->num_modes;
 }
@@ -457,6 +507,9 @@ static int rm69220_set_mode(struct drm_panel *panel,
 	if (!ctx->enabled)
 		return -EINVAL;
 
+	/* It is only lit at 120 Hz */
+	dsi_ctx.accum_err = rm69220_set_spot(ctx, false);
+
 	low_power = ctx->low_power;
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
 	rm69220_set_low_power(ctx, &dsi_ctx, new->low_power);
@@ -465,6 +518,8 @@ static int rm69220_set_mode(struct drm_panel *panel,
 	if (!new->low_power)
 		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, RM69220_RATE,
 						 new->rate);
+	if (!dsi_ctx.accum_err)
+		ctx->mode = new;
 
 	return dsi_ctx.accum_err;
 }
@@ -472,11 +527,14 @@ static int rm69220_set_mode(struct drm_panel *panel,
 static const struct drm_display_mode *
 rm69220_get_idle_mode(struct drm_panel *panel)
 {
+	struct rm69220 *ctx = to_rm69220(panel);
+
 	/* A dark picture changes visibly with the refresh rate */
-	if (backlight_get_brightness(panel->backlight) < RM69220_MIN_IDLE_BRIGHTNESS)
+	if (ctx->spot.on ||
+	    backlight_get_brightness(panel->backlight) < RM69220_MIN_IDLE_BRIGHTNESS)
 		return NULL;
 
-	return &to_rm69220(panel)->variant->modes[RM69220_60HZ].mode;
+	return &ctx->variant->modes[RM69220_60HZ].mode;
 }
 
 static int rm69220_check(struct drm_panel *panel)
@@ -620,6 +678,12 @@ static int rm69220_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "Failed to set up the high brightness mode\n");
+
+	ctx->spot.set = rm69220_spot_set;
+	ret = devm_panel_spot_init(dev, &ctx->spot);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to register the fingerprint light\n");
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;

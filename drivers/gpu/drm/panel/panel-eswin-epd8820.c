@@ -36,17 +36,20 @@
 #define EPD8820_RATE		0x86
 #define EPD8820_POWER_MODE	0x90
 #define EPD8820_PPS		0xa3
+#define EPD8820_SPOT		0xae	/* light for the fingerprint sensor */
 
 struct epd8820 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
 	struct panel_hbm hbm;
+	struct panel_spot spot;
 	struct drm_connector *connector;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *vddi_gpio;
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *vci_gpio;
+	const struct epd8820_mode *mode;	/* the one that is running */
 	struct mutex lock;	/* protects the state against updates while it runs */
 	bool enabled;
 	bool powered;
@@ -82,6 +85,7 @@ struct epd8820_mode {
  * 120, 90 and 60 Hz, the first mode is the preferred one. The 30 Hz mode is
  * the one for an always-on display: 60 nits at most.
  */
+#define EPD8820_120HZ		0
 #define EPD8820_60HZ		2
 
 static const struct epd8820_mode epd8820_modes[] = {
@@ -131,6 +135,7 @@ static void epd8820_power_off(struct epd8820 *ctx)
 	gpiod_set_value_cansleep(ctx->vddi_gpio, 0);
 	ctx->powered = false;
 	ctx->low_power = false;
+	ctx->spot.on = false;
 }
 
 static void epd8820_power_on(struct epd8820 *ctx,
@@ -185,6 +190,39 @@ static void epd8820_set_low_power(struct epd8820 *ctx,
 					 on ? 0x41 : 0x40);
 	if (!dsi_ctx->accum_err)
 		ctx->low_power = on;
+}
+
+/* The panel draws the spot at 120 Hz only, the first parameter turns it on */
+static int epd8820_set_spot(struct epd8820 *ctx, bool on)
+{
+	const struct epd8820_mode *mode = &epd8820_modes[EPD8820_120HZ];
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	/* It goes off together with the panel */
+	if (!ctx->enabled)
+		return on ? -ENODEV : 0;
+	if (on == ctx->spot.on)
+		return 0;
+	if (on && ctx->mode != mode)
+		return -EAGAIN;
+
+	if (on)
+		ctx->spot.on = true;
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, EPD8820_RATE, mode->rate);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, EPD8820_SPOT, on ? 0x82 : 0x02,
+					 0x1c, 0xa0, 0x08, 0x00, 0x80, 0x08, 0x00);
+	if (!on && !dsi_ctx.accum_err)
+		ctx->spot.on = false;
+
+	return dsi_ctx.accum_err;
+}
+
+static int epd8820_spot_set(struct panel_spot *spot, bool on)
+{
+	struct epd8820 *ctx = container_of(spot, struct epd8820, spot);
+
+	guard(mutex)(&ctx->lock);
+	return epd8820_set_spot(ctx, on);
 }
 
 static void epd8820_write_pps(struct epd8820 *ctx,
@@ -294,6 +332,7 @@ static int epd8820_prepare(struct drm_panel *panel)
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
 	epd8820_set_low_power(ctx, &dsi_ctx, mode->low_power);
+	ctx->mode = mode;
 
 	/* Rather keep the bootloader's setup than have no picture at all */
 	if (dsi_ctx.accum_err && !lit)
@@ -360,6 +399,7 @@ static int epd8820_get_modes(struct drm_panel *panel,
 	connector->display_info.width_mm = epd8820_modes[0].mode.width_mm;
 	connector->display_info.height_mm = epd8820_modes[0].mode.height_mm;
 	ctx->connector = connector;
+	ctx->spot.connector = connector;
 
 	return ARRAY_SIZE(epd8820_modes);
 }
@@ -376,6 +416,9 @@ static int epd8820_set_mode(struct drm_panel *panel,
 	if (!ctx->enabled)
 		return -EINVAL;
 
+	/* It is only lit at 120 Hz */
+	dsi_ctx.accum_err = epd8820_set_spot(ctx, false);
+
 	low_power = ctx->low_power;
 	epd8820_set_low_power(ctx, &dsi_ctx, new->low_power);
 	if (low_power != new->low_power)
@@ -383,6 +426,8 @@ static int epd8820_set_mode(struct drm_panel *panel,
 	if (!new->low_power)
 		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, EPD8820_RATE,
 						 new->rate);
+	if (!dsi_ctx.accum_err)
+		ctx->mode = new;
 
 	return dsi_ctx.accum_err;
 }
@@ -391,7 +436,8 @@ static const struct drm_display_mode *
 epd8820_get_idle_mode(struct drm_panel *panel)
 {
 	/* A dark picture changes visibly with the refresh rate */
-	if (backlight_get_brightness(panel->backlight) < EPD8820_MIN_IDLE_BRIGHTNESS)
+	if (to_epd8820(panel)->spot.on ||
+	    backlight_get_brightness(panel->backlight) < EPD8820_MIN_IDLE_BRIGHTNESS)
 		return NULL;
 
 	return &epd8820_modes[EPD8820_60HZ].mode;
@@ -531,6 +577,12 @@ static int epd8820_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "Failed to set up the high brightness mode\n");
+
+	ctx->spot.set = epd8820_spot_set;
+	ret = devm_panel_spot_init(dev, &ctx->spot);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to register the fingerprint light\n");
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
