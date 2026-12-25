@@ -59,6 +59,8 @@
 #define PPS_VBAT_FAULT_UV	4550000
 #define PPS_VSYS_MAX_UV		4700000
 #define PPS_SOC_MAX		99
+/* Start only this many percent below the limit that the user has set */
+#define PPS_SOC_HYST		5
 
 /* The battery is as good as full: the main charger does the rest */
 #define PPS_IBAT_END_UA		900000
@@ -180,6 +182,17 @@ static int pps_request(struct pps_charger *pc, enum power_supply_property psp,
 	return ret;
 }
 
+/* The charge at which the user wants the charging to end, 100 for no limit */
+static int pps_get_soc_limit(struct pps_charger *pc)
+{
+	int soc;
+
+	if (pps_get(pc->battery, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD, &soc))
+		return 100;
+
+	return soc;
+}
+
 static int pps_get_port_temp(struct pps_charger *pc, int *temp)
 {
 	int ret, mdeg;
@@ -294,7 +307,7 @@ static int pps_charger_find_pump(struct power_supply *psy, void *data)
 
 static bool pps_charger_can_start(struct pps_charger *pc, int tport, int *vbat)
 {
-	int type, soc, tbat;
+	int type, soc, tbat, health;
 
 	if (pc->blocked || time_before(jiffies, pc->earliest) ||
 	    pps_get(pc->source, POWER_SUPPLY_PROP_USB_TYPE, &type) ||
@@ -309,10 +322,12 @@ static bool pps_charger_can_start(struct pps_charger *pc, int tport, int *vbat)
 
 	if (pps_get(pc->battery, POWER_SUPPLY_PROP_CAPACITY, &soc) ||
 	    pps_get(pc->battery, POWER_SUPPLY_PROP_TEMP, &tbat) ||
-	    pps_get(pc->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, vbat))
+	    pps_get(pc->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, vbat) ||
+	    pps_get(pc->source, POWER_SUPPLY_PROP_HEALTH, &health))
 		return false;
 
-	return soc < PPS_SOC_MAX &&
+	return soc < min(PPS_SOC_MAX, pps_get_soc_limit(pc) - PPS_SOC_HYST) &&
+	       health == POWER_SUPPLY_HEALTH_GOOD &&
 	       *vbat >= PPS_VBAT_START_MIN_UV && *vbat <= PPS_VBAT_START_MAX_UV &&
 	       tbat >= PPS_TBAT_MIN + PPS_TBAT_HYST &&
 	       tbat <= PPS_TBAT_MAX - PPS_TBAT_HYST &&
@@ -399,7 +414,7 @@ static const char *pps_charger_regulate(struct pps_charger *pc, int tport)
 {
 	int online, status, health, vbat, ibat, tbat, vbus, ibus, tpump, vsys;
 	enum power_supply_property psp = POWER_SUPPLY_PROP_VOLTAGE_NOW;
-	int cv, vbus_max;
+	int cv, vbus_max, source_health, soc, soc_limit;
 
 	if (pps_get(pc->source, POWER_SUPPLY_PROP_ONLINE, &online) ||
 	    online != PPS_SOURCE_PPS)
@@ -413,9 +428,17 @@ static const char *pps_charger_regulate(struct pps_charger *pc, int tport)
 	    pps_get(pc->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat) ||
 	    pps_get(pc->battery, POWER_SUPPLY_PROP_CURRENT_NOW, &ibat) ||
 	    pps_get(pc->battery, POWER_SUPPLY_PROP_TEMP, &tbat) ||
+	    pps_get(pc->battery, POWER_SUPPLY_PROP_CAPACITY, &soc) ||
+	    pps_get(pc->source, POWER_SUPPLY_PROP_HEALTH, &source_health) ||
 	    iio_read_channel_processed(pc->vsys, &vsys) < 0) {
 		pc->blocked = true;
 		return "measurement failed";
+	}
+
+	if (source_health != POWER_SUPPLY_HEALTH_GOOD) {
+		pc->blocked = true;
+		dev_warn(pc->dev, "source health %d\n", source_health);
+		return "source fault";
 	}
 
 	/* A low VBUS turns the pump off, the status shows if it did */
@@ -449,6 +472,10 @@ static const char *pps_charger_regulate(struct pps_charger *pc, int tport)
 		pc->blocked = true;
 		return "time is up";
 	}
+
+	soc_limit = pps_get_soc_limit(pc);
+	if (soc_limit < 100 && soc >= soc_limit)
+		return "charge limit reached";
 
 	cv = tbat <= PPS_TBAT_COOL ? PPS_VBAT_CV_COOL_UV : PPS_VBAT_CV_UV;
 	if (vbat > cv - PPS_VBAT_END_GAP_UV && ibat < PPS_IBAT_END_UA) {
