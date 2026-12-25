@@ -18,6 +18,7 @@
 
 #include <linux/delay.h>
 #include <linux/iio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -27,6 +28,8 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/thermal.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define MT6375_GAUGE_DEFAULT_RINT_UOHM	120000
 
@@ -91,8 +94,73 @@
 #define MT6375_GAUGE_LEARN_SPAN		50
 #define MT6375_GAUGE_LEARN_MAX		110
 
+/*
+ * Interrupts of the gauge and of the battery voltage comparator. They share
+ * one interrupt of the MT6375.
+ */
+#define MT6375_REG_BM_INT_CON_CLR(n)	(0x226 + (n) * 3)
+#define MT6375_REG_BM_INT_CON0_SET	0x225
+#define MT6375_REG_BM_INT_MASK0_CLR	0x22F
+#define MT6375_REG_BM_INT_STATUS0	0x236
+#define MT6375_BM_INT_CUR_H		BIT(2)	/* discharge current dropped */
+#define MT6375_BM_INT_CUR_L		BIT(3)	/* discharge current rose */
+#define MT6375_BM_INT_REGS		3
+#define MT6375_REG_HK_INT_CON_CLR(n)	(0x312 + (n) * 3)
+#define MT6375_REG_HK_INT_CON0_SET	0x311
+#define MT6375_REG_HK_INT_MASK0_CLR	0x318
+#define MT6375_REG_HK_INT_STATUS0	0x31C
+#define MT6375_HK_INT_BAT_H		BIT(0)
+#define MT6375_HK_INT_BAT_L		BIT(1)
+#define MT6375_HK_INT_REGS		2
+
+/* Thresholds for the instant battery current, coded like it */
+#define MT6375_REG_FGADC_CUR_LTH	0x2E9
+#define MT6375_REG_FGADC_CUR_HTH	0x2EB
+/* Compare a bit earlier, for the tolerance of the measurement */
+#define MT6375_GAUGE_OC_PERCENT		95
+
+/* Battery voltage comparator */
+#define MT6375_REG_LBAT0		0x4AD
+#define MT6375_LBAT_EN			BIT(0)
+#define MT6375_REG_LBAT1		0x4AE
+#define MT6375_LBAT_DEBT_MIN		GENMASK(5, 4)
+#define MT6375_LBAT_DEBT_MAX		GENMASK(3, 2)
+#define MT6375_LBAT_DET_PRD		GENMASK(1, 0)
+#define MT6375_REG_LBAT_MAX_EN		0x4AF
+#define MT6375_REG_LBAT_VOLT_MAX	0x4B0
+#define MT6375_REG_LBAT_MIN_EN		0x4B2
+#define MT6375_REG_LBAT_VOLT_MIN	0x4B3
+#define MT6375_LBAT_MINMAX_EN		GENMASK(1, 0)
+#define MT6375_LBAT_FULL_MV		7360
+
+/* How often to look for thresholds that fit the battery temperature better */
+#define MT6375_GAUGE_VLOW_POLL_MS	30000
+
 /* Thermal zone of the battery NTC thermistor */
 #define MT6375_GAUGE_TZ_NAME		"battery-thermal"
+
+/* Battery voltages in mV for a battery temperature from min_temp (degC) up */
+struct mt6375_gauge_vlow {
+	s32 min_temp;
+	u32 low;
+	u32 low_release;
+	u32 crit;
+	u32 crit_release;
+};
+
+#define MT6375_GAUGE_VLOW_MAX		4
+#define MT6375_GAUGE_VLOW_CELLS		(sizeof(struct mt6375_gauge_vlow) / sizeof(u32))
+
+/*
+ * What the battery can still deliver, reported as a temperature in degrees so
+ * that the cooling devices of the thermal framework can save power
+ */
+enum mt6375_gauge_load {
+	MT6375_LOAD_OK,
+	MT6375_LOAD_LOW_VOLTAGE,
+	MT6375_LOAD_OVERCURRENT,
+	MT6375_LOAD_CRITICAL_VOLTAGE,
+};
 
 /* State of charge and coulomb counter of a battery at rest */
 struct mt6375_gauge_rest {
@@ -133,6 +201,18 @@ struct mt6375_gauge_data {
 	/* The charger stops at the end and starts again below the start */
 	int charge_start;
 	int charge_end;
+
+	/* Protection of the battery against overload */
+	struct mutex load_lock;
+	struct thermal_zone_device *load_tz;
+	struct delayed_work vlow_work;
+	struct mt6375_gauge_vlow vlow[MT6375_GAUGE_VLOW_MAX];
+	const struct mt6375_gauge_vlow *vlow_cur;
+	int num_vlow;
+	u32 oc_ua[2];		/* limit, release */
+	int vlow_level;		/* 0 good, 1 low, 2 critical */
+	bool overcurrent;
+	bool load_dropping;
 };
 
 /* Returns battery terminal voltage in microvolts */
@@ -656,6 +736,254 @@ static const struct power_supply_desc mt6375_gauge_psy_desc = {
 	.no_thermal	= true,
 };
 
+/* Threshold register value for a discharge current */
+static u16 mt6375_gauge_oc_code(struct mt6375_gauge_data *ddata, u32 ua)
+{
+	u64 lsb = div_u64((u64)ua * ddata->shunt_uohm, ddata->gain_uohm);
+
+	lsb = div_u64(lsb * 1000, MT6375_FGADC_CUR_LSB_NA);
+	lsb = div_u64(lsb * MT6375_GAUGE_OC_PERCENT, 100);
+	return U16_MAX - min_t(u64, lsb, S16_MAX);
+}
+
+static int mt6375_gauge_write16(struct mt6375_gauge_data *ddata,
+				unsigned int reg, u16 val)
+{
+	u8 buf[2];
+
+	put_unaligned_le16(val, buf);
+	return regmap_bulk_write(ddata->regmap, reg, buf, sizeof(buf));
+}
+
+/* Wait for the next higher and lower level. Call with load_lock held. */
+static int mt6375_gauge_arm(struct mt6375_gauge_data *ddata)
+{
+	const struct mt6375_gauge_vlow *v = ddata->vlow_cur;
+	struct regmap *map = ddata->regmap;
+	u32 low = ddata->vlow_level ? v->crit : v->low;
+	u32 high = ddata->vlow_level == 2 ? v->crit_release : v->low_release;
+	int ret;
+
+	ret = regmap_write(map, MT6375_REG_BM_INT_CON_CLR(0),
+			   MT6375_BM_INT_CUR_H | MT6375_BM_INT_CUR_L);
+	/* Turn the comparator off for a moment, so that it starts anew */
+	ret = ret ?: regmap_write(map, MT6375_REG_LBAT0, 0);
+	ret = ret ?: regmap_write(map, MT6375_REG_LBAT_MIN_EN, 0);
+	ret = ret ?: regmap_write(map, MT6375_REG_LBAT_MAX_EN, 0);
+	ret = ret ?: mt6375_gauge_write16(ddata, MT6375_REG_LBAT_VOLT_MIN,
+					  (low << 12) / MT6375_LBAT_FULL_MV);
+	ret = ret ?: mt6375_gauge_write16(ddata, MT6375_REG_LBAT_VOLT_MAX,
+					  (high << 12) / MT6375_LBAT_FULL_MV);
+	ret = ret ?: mt6375_gauge_write16(ddata, MT6375_REG_FGADC_CUR_LTH,
+					  mt6375_gauge_oc_code(ddata, ddata->oc_ua[0]));
+	ret = ret ?: mt6375_gauge_write16(ddata, MT6375_REG_FGADC_CUR_HTH,
+					  mt6375_gauge_oc_code(ddata, ddata->oc_ua[1]));
+	if (ret)
+		return ret;
+	usleep_range(200, 300);
+
+	/* What is still pending belongs to the old thresholds */
+	ret = regmap_write(map, MT6375_REG_HK_INT_STATUS0,
+			   MT6375_HK_INT_BAT_H | MT6375_HK_INT_BAT_L);
+	ret = ret ?: regmap_write(map, MT6375_REG_BM_INT_STATUS0,
+				  MT6375_BM_INT_CUR_H | MT6375_BM_INT_CUR_L);
+	ret = ret ?: regmap_write(map, MT6375_REG_BM_INT_CON0_SET,
+				  ddata->overcurrent ? MT6375_BM_INT_CUR_H :
+						       MT6375_BM_INT_CUR_L);
+	if (!ret && ddata->vlow_level < 2)
+		ret = regmap_write(map, MT6375_REG_LBAT_MIN_EN, MT6375_LBAT_MINMAX_EN);
+	if (!ret && ddata->vlow_level > 0)
+		ret = regmap_write(map, MT6375_REG_LBAT_MAX_EN, MT6375_LBAT_MINMAX_EN);
+	return ret ?: regmap_write(map, MT6375_REG_LBAT0, MT6375_LBAT_EN);
+}
+
+static enum mt6375_gauge_load mt6375_gauge_get_load(struct mt6375_gauge_data *ddata)
+{
+	if (ddata->vlow_level == 2)
+		return MT6375_LOAD_CRITICAL_VOLTAGE;
+	if (ddata->overcurrent)
+		return MT6375_LOAD_OVERCURRENT;
+	return ddata->vlow_level ? MT6375_LOAD_LOW_VOLTAGE : MT6375_LOAD_OK;
+}
+
+static irqreturn_t mt6375_gauge_irq(int irq, void *data)
+{
+	struct mt6375_gauge_data *ddata = data;
+	enum mt6375_gauge_load old, load;
+	unsigned int hk, bm;
+	int ret;
+
+	mutex_lock(&ddata->load_lock);
+	if (regmap_read(ddata->regmap, MT6375_REG_HK_INT_STATUS0, &hk) ||
+	    regmap_read(ddata->regmap, MT6375_REG_BM_INT_STATUS0, &bm)) {
+		mutex_unlock(&ddata->load_lock);
+		return IRQ_HANDLED;
+	}
+
+	old = mt6375_gauge_get_load(ddata);
+	if ((hk & MT6375_HK_INT_BAT_L) && ddata->vlow_level < 2)
+		ddata->vlow_level++;
+	else if ((hk & MT6375_HK_INT_BAT_H) && ddata->vlow_level > 0)
+		ddata->vlow_level--;
+	if ((bm & MT6375_BM_INT_CUR_L) && !ddata->overcurrent)
+		ddata->overcurrent = true;
+	else if ((bm & MT6375_BM_INT_CUR_H) && ddata->overcurrent)
+		ddata->overcurrent = false;
+	load = mt6375_gauge_get_load(ddata);
+	if (load != old)
+		ddata->load_dropping = load < old;
+
+	ret = mt6375_gauge_arm(ddata);
+	mutex_unlock(&ddata->load_lock);
+	if (ret)
+		dev_err_ratelimited(ddata->dev, "Failed to set thresholds: %d\n", ret);
+
+	if (load == old)
+		return IRQ_HANDLED;
+
+	thermal_zone_device_update(ddata->load_tz, THERMAL_EVENT_UNSPECIFIED);
+	/* The governor lowers the cooling states one trip at a time */
+	if (load < old)
+		thermal_zone_device_update(ddata->load_tz, THERMAL_EVENT_UNSPECIFIED);
+
+	return IRQ_HANDLED;
+}
+
+/* A cold battery needs higher thresholds */
+static void mt6375_gauge_vlow_work(struct work_struct *work)
+{
+	struct mt6375_gauge_data *ddata =
+		container_of(work, struct mt6375_gauge_data, vlow_work.work);
+	const struct mt6375_gauge_vlow *v = ddata->vlow, *old;
+	int temp, ret = 0;
+
+	if (!mt6375_gauge_get_temp(ddata, &temp)) {
+		while (v < &ddata->vlow[ddata->num_vlow - 1] && temp < v->min_temp * 10)
+			v++;
+
+		mutex_lock(&ddata->load_lock);
+		old = ddata->vlow_cur;
+		if (v != old) {
+			ddata->vlow_cur = v;
+			ret = mt6375_gauge_arm(ddata);
+			if (ret)	/* try again the next time */
+				ddata->vlow_cur = old;
+		}
+		mutex_unlock(&ddata->load_lock);
+	}
+	if (ret)
+		dev_err(ddata->dev, "Failed to set thresholds: %d\n", ret);
+
+	schedule_delayed_work(&ddata->vlow_work,
+			      msecs_to_jiffies(MT6375_GAUGE_VLOW_POLL_MS));
+}
+
+static int mt6375_gauge_load_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct mt6375_gauge_data *ddata = thermal_zone_device_priv(tz);
+
+	guard(mutex)(&ddata->load_lock);
+	*temp = mt6375_gauge_get_load(ddata) * 1000;
+	return 0;
+}
+
+static int mt6375_gauge_load_get_trend(struct thermal_zone_device *tz,
+				       const struct thermal_trip *trip,
+				       enum thermal_trend *trend)
+{
+	struct mt6375_gauge_data *ddata = thermal_zone_device_priv(tz);
+
+	guard(mutex)(&ddata->load_lock);
+	*trend = ddata->load_dropping ? THERMAL_TREND_DROPPING :
+					THERMAL_TREND_RAISING;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops mt6375_gauge_load_ops = {
+	.get_temp = mt6375_gauge_load_get_temp,
+	.get_trend = mt6375_gauge_load_get_trend,
+};
+
+static void mt6375_gauge_stop_load(void *data)
+{
+	struct mt6375_gauge_data *ddata = data;
+
+	cancel_delayed_work_sync(&ddata->vlow_work);
+	regmap_write(ddata->regmap, MT6375_REG_LBAT0, 0);
+	regmap_write(ddata->regmap, MT6375_REG_BM_INT_CON_CLR(0), 0xff);
+}
+
+/*
+ * Tell the thermal framework when the battery voltage drops too low or the
+ * battery current gets too high, before the phone turns off.
+ */
+static int mt6375_gauge_init_load(struct mt6375_gauge_data *ddata)
+{
+	struct device *dev = ddata->dev;
+	struct regmap *map = ddata->regmap;
+	int i, irq, num, ret;
+
+	irq = platform_get_irq_optional(to_platform_device(dev), 0);
+	if (irq == -ENXIO)
+		return 0;
+	if (irq < 0)
+		return irq;
+
+	num = device_property_count_u32(dev, "mediatek,low-voltage-limits");
+	if (num <= 0 || num % MT6375_GAUGE_VLOW_CELLS ||
+	    num > MT6375_GAUGE_VLOW_MAX * MT6375_GAUGE_VLOW_CELLS)
+		return dev_err_probe(dev, -EINVAL, "Invalid low voltage limits\n");
+	ddata->num_vlow = num / MT6375_GAUGE_VLOW_CELLS;
+	ret = device_property_read_u32_array(dev, "mediatek,low-voltage-limits",
+					     (u32 *)ddata->vlow, num);
+	if (ret)
+		return ret;
+	ret = device_property_read_u32_array(dev, "mediatek,overcurrent-microamp",
+					     ddata->oc_ua, ARRAY_SIZE(ddata->oc_ua));
+	if (ret)
+		return dev_err_probe(dev, ret, "Invalid overcurrent limits\n");
+
+	mutex_init(&ddata->load_lock);
+	INIT_DELAYED_WORK(&ddata->vlow_work, mt6375_gauge_vlow_work);
+	ddata->vlow_cur = ddata->vlow;
+
+	/* The bootloader can have left some interrupts on */
+	for (i = 0; i < MT6375_BM_INT_REGS && !ret; i++)
+		ret = regmap_write(map, MT6375_REG_BM_INT_CON_CLR(i), 0xff);
+	for (i = 0; i < MT6375_HK_INT_REGS && !ret; i++)
+		ret = regmap_write(map, MT6375_REG_HK_INT_CON_CLR(i), 0xff);
+	ret = ret ?: regmap_write(map, MT6375_REG_BM_INT_MASK0_CLR,
+				  MT6375_BM_INT_CUR_H | MT6375_BM_INT_CUR_L);
+	ret = ret ?: regmap_write(map, MT6375_REG_HK_INT_MASK0_CLR,
+				  MT6375_HK_INT_BAT_H | MT6375_HK_INT_BAT_L);
+	/* Look every 15 ms, react to one low or eight high voltages */
+	ret = ret ?: regmap_write(map, MT6375_REG_LBAT1, MT6375_LBAT_DEBT_MAX);
+	if (ret)
+		return ret;
+
+	ddata->load_tz = devm_thermal_of_zone_register(dev, 0, ddata,
+						       &mt6375_gauge_load_ops);
+	if (IS_ERR(ddata->load_tz))
+		return dev_err_probe(dev, PTR_ERR(ddata->load_tz),
+				     "No thermal zone for the battery load\n");
+
+	ret = devm_add_action_or_reset(dev, mt6375_gauge_stop_load, ddata);
+	if (ret)
+		return ret;
+	ret = devm_request_threaded_irq(dev, irq, NULL, mt6375_gauge_irq,
+					IRQF_ONESHOT, "mt6375-gauge", ddata);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &ddata->load_lock)
+		ret = mt6375_gauge_arm(ddata);
+	ret = ret ?: regmap_write(map, MT6375_REG_HK_INT_CON0_SET,
+				  MT6375_HK_INT_BAT_H | MT6375_HK_INT_BAT_L);
+	if (!ret)
+		schedule_delayed_work(&ddata->vlow_work, 0);
+	return ret;
+}
+
 static int mt6375_gauge_init_gain(struct mt6375_gauge_data *ddata)
 {
 	static const u32 gain_uohm[] = { 5000, 2000, 1000, 500 };
@@ -729,6 +1057,11 @@ static int mt6375_gauge_probe(struct platform_device *pdev)
 				     "monitored-battery has no ocv-capacity-table\n");
 
 	platform_set_drvdata(pdev, ddata);
+
+	/* The gauge is useful without it */
+	ret = mt6375_gauge_init_load(ddata);
+	if (ret)
+		dev_err(dev, "No protection against overload: %d\n", ret);
 	return 0;
 }
 
