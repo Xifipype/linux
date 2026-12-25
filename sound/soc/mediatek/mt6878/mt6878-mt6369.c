@@ -4,9 +4,11 @@
 //
 // Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
 
+#include <linux/input.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <sound/jack.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
@@ -180,9 +182,81 @@ static int mt6878_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static struct snd_soc_jack mt6878_mt6369_jack;
+
+static struct snd_soc_jack_pin mt6878_mt6369_jack_pins[] = {
+	{
+		.pin = "Headphone",
+		.mask = SND_JACK_HEADPHONE,
+	},
+	{
+		.pin = "Headset Mic",
+		.mask = SND_JACK_MICROPHONE,
+	},
+};
+
+static const struct snd_soc_dapm_widget mt6878_mt6369_jack_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+};
+
+static const struct snd_soc_dapm_route mt6878_mt6369_jack_routes[] = {
+	{ "Headphone", NULL, "HPL" },
+	{ "Headphone", NULL, "HPR" },
+	{ "AIN1", NULL, "Headset Mic" },
+};
+
+/* Headsets, on boards where the codec can detect them */
+static int mt6878_mt6369_jack_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(rtd->card);
+	struct snd_soc_jack *jack = &mt6878_mt6369_jack;
+	int ret;
+
+	if (!device_property_present(codec->dev, "mode-switch"))
+		return 0;
+
+	ret = snd_soc_dapm_new_controls(dapm, mt6878_mt6369_jack_widgets,
+					ARRAY_SIZE(mt6878_mt6369_jack_widgets));
+	if (ret)
+		return ret;
+
+	ret = snd_soc_dapm_add_routes(dapm, mt6878_mt6369_jack_routes,
+				      ARRAY_SIZE(mt6878_mt6369_jack_routes));
+	if (ret)
+		return ret;
+
+	ret = snd_soc_card_jack_new_pins(rtd->card, "Headset Jack",
+					 SND_JACK_HEADSET | SND_JACK_BTN_0 |
+					 SND_JACK_BTN_1 | SND_JACK_BTN_2,
+					 jack, mt6878_mt6369_jack_pins,
+					 ARRAY_SIZE(mt6878_mt6369_jack_pins));
+	if (ret)
+		return ret;
+
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_1, KEY_VOLUMEDOWN);
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
+
+	return snd_soc_component_set_jack(codec, jack, NULL);
+}
+
 static int mt6878_mt6369_init(struct snd_soc_pcm_runtime *rtd)
 {
+	int ret;
+
+	ret = mt6878_mt6369_jack_init(rtd);
+	if (ret)
+		return ret;
+
 	return mt6878_mt6369_mtkaif_calibration(rtd);
+}
+
+static void mt6878_mt6369_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	snd_soc_component_set_jack(snd_soc_rtd_to_codec(rtd, 0)->component,
+				   NULL, NULL);
 }
 
 /* The AFE drives the bus with 2 x 32 bits, whatever the stream is */
@@ -258,6 +332,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 		.no_pcm = 1,
 		.ignore_suspend = 1,
 		.init = mt6878_mt6369_init,
+		.exit = mt6878_mt6369_exit,
 		SND_SOC_DAILINK_REG(primary_codec),
 	},
 	{
