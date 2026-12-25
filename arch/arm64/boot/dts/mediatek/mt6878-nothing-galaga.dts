@@ -567,6 +567,12 @@
 				};
 			};
 		};
+
+		usb-port-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&usb_port_ntc>;
+		};
 	};
 
 	battery_ntc: thermistor {
@@ -576,6 +582,26 @@
 		pullup-ohm = <24000>;
 		pulldown-ohm = <0>;
 		#thermal-sensor-cells = <0>;
+	};
+
+	usb_port_ntc: thermistor-usb-port {
+		compatible = "murata,ncp15xh103";
+		io-channels = <&mt6375_adc MT6375_ADC_TS>;
+		pullup-uv = <1800000>;
+		pullup-ohm = <3900>;
+		pulldown-ohm = <0>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	pps-charger {
+		compatible = "nothing,galaga-pps-charger";
+		charge-pumps = <&sc8541>, <&nu2115>, <&sgm41606s>;
+		main-charger = <&mt6375_charger>;
+		fuel-gauge = <&mt6375_gauge>;
+		usb-source = <&mt6375_tcpc>;
+		io-channels = <&mt6375_adc MT6375_ADC_VSYS>,
+			      <&mt6375_adc MT6375_ADC_CHGVIN>;
+		io-channel-names = "vsys", "vbus";
 	};
 };
 
@@ -1245,7 +1271,7 @@
 			#io-channel-cells = <1>;
 		};
 
-		charger {
+		mt6375_charger: charger {
 			compatible = "mediatek,mt6375-charger";
 			interrupts = <MT6375_FL_PWR_RDY>,
 				     <MT6375_FL_DETACH>,
@@ -1262,7 +1288,7 @@
 			};
 		};
 
-		gauge {
+		mt6375_gauge: gauge {
 			compatible = "mediatek,mt6375-gauge";
 			io-channels = <&mt6375_adc MT6375_ADC_VBAT>;
 			io-channel-names = "vbat";
@@ -1276,7 +1302,7 @@
 			shunt-resistor-micro-ohms = <1000>;
 		};
 
-		tcpc {
+		mt6375_tcpc: tcpc {
 			compatible = "mediatek,mt6375-tcpc";
 			interrupts = <MT6375_PD_EVT>;
 
@@ -1289,7 +1315,8 @@
 				typec-power-opmode = "default";
 				op-sink-microwatt = <5000000>;
 				sink-pdos = <PDO_FIXED(5000, 3000,
-						       PDO_FIXED_USB_COMM)>;
+						       PDO_FIXED_USB_COMM)
+					     PDO_PPS_APDO(5000, 11000, 2500)>;
 				source-pdos = <PDO_FIXED(5000, 500,
 							 PDO_FIXED_USB_COMM |
 							 PDO_FIXED_DATA_SWAP)>;
@@ -1505,6 +1532,25 @@
 			};
 		};
 	};
+
+	/* One of these charge pumps is fitted */
+	sgm41606s: charger@65 {
+		compatible = "sgmicro,sgm41606s";
+		reg = <0x65>;
+		interrupts-extended = <&pio 12 IRQ_TYPE_EDGE_FALLING>;
+	};
+
+	sc8541: charger@6a {
+		compatible = "southchip,sc8541";
+		reg = <0x6a>;
+		interrupts-extended = <&pio 12 IRQ_TYPE_EDGE_FALLING>;
+	};
+
+	nu2115: charger@6d {
+		compatible = "nuvolta,nu2115";
+		reg = <0x6d>;
+		interrupts-extended = <&pio 12 IRQ_TYPE_EDGE_FALLING>;
+	};
 };
 
 &i2c8 {
@@ -1712,6 +1758,7 @@
 			};
 		};
 	};
+
 };
 
 &camsv4 {
