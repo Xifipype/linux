@@ -1201,6 +1201,8 @@ patternProperties:
     deprecated: true
   "^nutsboard,.*":
     description: NutsBoard
+  "^nuvolta,.*":
+    description: NuVolta Technologies Inc.
   "^nuvoton,.*":
     description: Nuvoton Technology Corporation
   "^nvd,.*":
@@ -1571,6 +1573,8 @@ patternProperties:
     description: Sophgo Technology Inc.
   "^sourceparts,.*":
     description: Source Parts Inc.
+  "^southchip,.*":
+    description: Southchip Semiconductor Technology (Shanghai) Co., Ltd.
   "^spacemit,.*":
     description: SpacemiT (Hangzhou) Technology Co. Ltd
   "^spansion,.*":
