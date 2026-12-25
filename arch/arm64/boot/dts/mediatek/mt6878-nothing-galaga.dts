@@ -811,6 +811,12 @@
 					type = "passive";
 				};
 
+				skin_47: trip-47 {
+					temperature = <47000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				skin_48: trip-48 {
 					temperature = <48000>;
 					hysteresis = <2000>;
@@ -883,6 +889,21 @@
 				map9 {
 					trip = <&skin_50>;
 					cooling-device = <&mt6375_charger 4 4>;
+				};
+
+				map10 {
+					trip = <&skin_43>;
+					cooling-device = <&panel 5 5>;
+				};
+
+				map11 {
+					trip = <&skin_45>;
+					cooling-device = <&panel 6 6>;
+				};
+
+				map12 {
+					trip = <&skin_47>;
+					cooling-device = <&panel 10 10>;
 				};
 			};
 		};
