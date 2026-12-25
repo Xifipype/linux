@@ -400,6 +400,7 @@ config TOUCHSCREEN_FUJITSU
 config TOUCHSCREEN_FT3683G_SPI
 	tristate "FocalTech FT3683G SPI touchscreen"
 	depends on SPI_MASTER
+	depends on DRM || !DRM
 	help
 	  Say Y here to enable support for FocalTech FT3683G SPI touchscreens.
 

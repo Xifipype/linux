@@ -18,8 +18,10 @@
 #include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/platform_data/spi-mt65xx.h>
 #include <linux/spi/spi.h>
+#include <drm/drm_panel.h>
 
 #define FTS_SPI_RETRY_COUNT		3
 #define FTS_CS_HIGH_DELAY_US		150
@@ -69,7 +71,10 @@ struct ft3683g_ts {
 	u8 *rx_buf;
 	u8 *touch_buf;
 	u32 max_touches;
-	bool wake_irq;
+	struct drm_panel_follower follower;
+	struct work_struct wake_work;
+	bool asleep;
+	bool gesture;		/* asleep, but still looks for the double tap */
 };
 
 static u16 ft3683g_crc_kermit(const u8 *data, size_t len)
@@ -233,14 +238,22 @@ static int ft3683g_power_on(struct ft3683g_ts *ts, unsigned int boot_ms)
 	return 0;
 }
 
-static void ft3683g_power_off(void *data)
+static void ft3683g_power_off(struct ft3683g_ts *ts)
 {
-	struct ft3683g_ts *ts = data;
-
 	ft3683g_write_reg(ts, FTS_REG_POWER_MODE, FTS_POWER_MODE_SLEEP);
 	ft3683g_assert_reset(ts);
 	regulator_disable(ts->vdd);
 	gpiod_set_value_cansleep(ts->dvdd_gpio, 0);
+}
+
+static void ft3683g_stop(void *data)
+{
+	struct ft3683g_ts *ts = data;
+
+	if (ts->gesture)
+		disable_irq_wake(ts->spi->irq);
+	if (!ts->asleep || ts->gesture)
+		ft3683g_power_off(ts);
 }
 
 /* Only the double tap may wake the system */
@@ -323,11 +336,30 @@ static void ft3683g_report(struct ft3683g_ts *ts, const u8 *buf)
 	ft3683g_sync(ts);
 }
 
+static void ft3683g_report_gesture(struct ft3683g_ts *ts)
+{
+	u8 gesture;
+
+	if (ft3683g_read_reg(ts, FTS_REG_GESTURE_ID, &gesture) ||
+	    gesture != FTS_GESTURE_DOUBLE_TAP)
+		return;
+
+	input_report_key(ts->input, KEY_WAKEUP, 1);
+	input_sync(ts->input);
+	input_report_key(ts->input, KEY_WAKEUP, 0);
+	input_sync(ts->input);
+}
+
 static irqreturn_t ft3683g_irq_thread(int irq, void *data)
 {
 	struct ft3683g_ts *ts = data;
 	u8 etype;
 	int ret;
+
+	if (ts->gesture) {
+		ft3683g_report_gesture(ts);
+		return IRQ_HANDLED;
+	}
 
 	ret = ft3683g_read(ts, FTS_REG_TOUCH_DATA, ts->touch_buf,
 			   FTS_TOUCH_DATA_LEN_V2);
@@ -347,6 +379,86 @@ static irqreturn_t ft3683g_irq_thread(int irq, void *data)
 
 	return IRQ_HANDLED;
 }
+
+static void ft3683g_sleep(struct ft3683g_ts *ts)
+{
+	if (ts->asleep)
+		return;
+
+	ts->asleep = true;
+	disable_irq(ts->spi->irq);
+	if (device_may_wakeup(&ts->spi->dev)) {
+		ft3683g_select_gesture(ts);
+		ts->gesture = !ft3683g_set_gesture_mode(ts, true);
+	}
+	if (ts->gesture) {
+		enable_irq_wake(ts->spi->irq);
+		enable_irq(ts->spi->irq);
+	} else {
+		ft3683g_power_off(ts);
+	}
+	ft3683g_sync(ts);
+}
+
+static int ft3683g_wake(struct ft3683g_ts *ts)
+{
+	int ret;
+
+	if (!ts->asleep)
+		return 0;
+
+	if (ts->gesture) {
+		disable_irq(ts->spi->irq);
+		disable_irq_wake(ts->spi->irq);
+		ts->gesture = false;
+		ft3683g_assert_reset(ts);
+		gpiod_set_value_cansleep(ts->reset_gpio, 0);
+		msleep(50);
+		ft3683g_set_gesture_mode(ts, false);
+	} else {
+		ret = ft3683g_power_on(ts, 50);
+		if (ret)
+			return ret;
+	}
+
+	ts->asleep = false;
+	enable_irq(ts->spi->irq);
+	return 0;
+}
+
+static void ft3683g_wake_work(struct work_struct *work)
+{
+	struct ft3683g_ts *ts = container_of(work, struct ft3683g_ts, wake_work);
+
+	if (ft3683g_wake(ts))
+		dev_err(&ts->spi->dev, "failed to wake up\n");
+}
+
+/*
+ * Done in a work: The picture does not have to wait for the controller, and
+ * after a system suspend the SPI host has to resume first.
+ */
+static int ft3683g_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct ft3683g_ts *ts = container_of(follower, struct ft3683g_ts, follower);
+
+	queue_work(system_freezable_wq, &ts->wake_work);
+	return 0;
+}
+
+static int ft3683g_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct ft3683g_ts *ts = container_of(follower, struct ft3683g_ts, follower);
+
+	cancel_work_sync(&ts->wake_work);
+	ft3683g_sleep(ts);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs ft3683g_follower_funcs = {
+	.panel_prepared = ft3683g_panel_prepared,
+	.panel_unpreparing = ft3683g_panel_unpreparing,
+};
 
 static int ft3683g_probe(struct spi_device *spi)
 {
@@ -401,7 +513,7 @@ static int ft3683g_probe(struct spi_device *spi)
 	ret = ft3683g_power_on(ts, 200);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable vdd\n");
-	ret = devm_add_action_or_reset(dev, ft3683g_power_off, ts);
+	ret = devm_add_action_or_reset(dev, ft3683g_stop, ts);
 	if (ret)
 		return ret;
 
@@ -447,6 +559,14 @@ static int ft3683g_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
 
+	INIT_WORK(&ts->wake_work, ft3683g_wake_work);
+	if (drm_is_panel_follower(dev)) {
+		ts->follower.funcs = &ft3683g_follower_funcs;
+		ret = devm_drm_panel_add_follower(dev, &ts->follower);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to follow the panel\n");
+	}
+
 	ret = input_register_device(ts->input);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register input device\n");
@@ -463,46 +583,24 @@ static int ft3683g_suspend(struct device *dev)
 {
 	struct ft3683g_ts *ts = dev_get_drvdata(dev);
 
-	disable_irq(ts->spi->irq);
-	if (device_may_wakeup(dev)) {
-		ft3683g_select_gesture(ts);
-		if (!ft3683g_set_gesture_mode(ts, true))
-			ts->wake_irq = !enable_irq_wake(ts->spi->irq);
-	}
-	if (!ts->wake_irq)
-		ft3683g_power_off(ts);
-	ft3683g_sync(ts);
+	ft3683g_sleep(ts);
+	/* The SPI host is not back yet when the interrupt wakes the system */
+	if (ts->gesture)
+		disable_irq(ts->spi->irq);
 	return 0;
 }
 
 static int ft3683g_resume(struct device *dev)
 {
 	struct ft3683g_ts *ts = dev_get_drvdata(dev);
-	u8 gesture;
-	int ret;
 
-	if (ts->wake_irq) {
-		disable_irq_wake(ts->spi->irq);
-		ts->wake_irq = false;
-		if (!ft3683g_read_reg(ts, FTS_REG_GESTURE_ID, &gesture) &&
-		    gesture == FTS_GESTURE_DOUBLE_TAP) {
-			input_report_key(ts->input, KEY_WAKEUP, 1);
-			input_sync(ts->input);
-			input_report_key(ts->input, KEY_WAKEUP, 0);
-			input_sync(ts->input);
-		}
-		ft3683g_assert_reset(ts);
-		gpiod_set_value_cansleep(ts->reset_gpio, 0);
-		msleep(50);
-		ft3683g_set_gesture_mode(ts, false);
-	} else {
-		ret = ft3683g_power_on(ts, 50);
-		if (ret)
-			return ret;
+	if (ts->gesture) {
+		ft3683g_report_gesture(ts);
+		enable_irq(ts->spi->irq);
 	}
 
-	enable_irq(ts->spi->irq);
-	return 0;
+	/* Otherwise the panel wakes it */
+	return ts->follower.funcs ? 0 : ft3683g_wake(ts);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(ft3683g_pm_ops, ft3683g_suspend, ft3683g_resume);
