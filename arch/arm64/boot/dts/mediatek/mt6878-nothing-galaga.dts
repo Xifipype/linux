@@ -87,6 +87,20 @@
 		enable-active-high;
 	};
 
+	/* Under the display, on SPI1, which belongs to the TEE */
+	fingerprint {
+		compatible = "goodix,gw9598";
+		clocks = <&pericfg_ao CLK_PERAOP_SPI1_B>;
+		interrupts-extended = <&pio 18 IRQ_TYPE_EDGE_RISING>;
+		reset-gpios = <&pio 31 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&mt6369_vfp>;
+		pinctrl-names = "default", "active";
+		pinctrl-0 = <&fp_pins_off>;
+		pinctrl-1 = <&fp_pins_on>;
+		assigned-clocks = <&topckgen CLK_TOP_SPI1_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_MAINPLL_D6_D2>;
+	};
+
 	cam_tele_avdd: regulator-cam-tele-avdd {
 		compatible = "regulator-fixed";
 		regulator-name = "cam_tele_avdd";
@@ -1063,21 +1077,34 @@
 };
 
 &pio {
-	pinctrl-names = "default";
-	pinctrl-0 = <&fp_pins_off>;
-
-	/*
-	 * The fingerprint sensor is not powered: hold it in reset and do not
-	 * feed it through its SPI lines. SPI1 itself belongs to the TEE.
-	 */
+	/* Do not feed the fingerprint sensor through its SPI lines */
 	fp_pins_off: fp-off-pins {
-		pins-rst-spi {
-			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>,
-				 <PINMUX_GPIO60__FUNC_GPIO60>,
+		pins-spi {
+			pinmux = <PINMUX_GPIO60__FUNC_GPIO60>,
 				 <PINMUX_GPIO61__FUNC_GPIO61>,
 				 <PINMUX_GPIO62__FUNC_GPIO62>,
 				 <PINMUX_GPIO63__FUNC_GPIO63>;
 			output-low;
+		};
+	};
+
+	fp_pins_on: fp-on-pins {
+		pins-clk {
+			pinmux = <PINMUX_GPIO60__FUNC_SPI1_CLK>;
+			bias-pull-up;
+			drive-strength = <8>;
+		};
+
+		pins-cs-miso {
+			pinmux = <PINMUX_GPIO61__FUNC_SPI1_CSB>,
+				 <PINMUX_GPIO63__FUNC_SPI1_MI>;
+			bias-pull-up;
+		};
+
+		pins-mosi {
+			pinmux = <PINMUX_GPIO62__FUNC_SPI1_MO>;
+			bias-pull-down;
+			drive-strength = <4>;
 		};
 	};
 
@@ -1527,12 +1554,7 @@
 				regulator-boot-on;
 			};
 
-			/*
-			 * Fingerprint sensor. No consumer on purpose: only the
-			 * TEE talks to the sensor, so let the regulator core
-			 * switch it off.
-			 */
-			vfp {
+			mt6369_vfp: vfp {
 				regulator-name = "mt6369_vfp";
 				regulator-min-microvolt = <3300000>;
 				regulator-max-microvolt = <3300000>;
@@ -2239,7 +2261,6 @@
 			};
 		};
 	};
-
 };
 
 &camsv4 {
