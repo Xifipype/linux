@@ -140,10 +140,14 @@ static int mt6375_adc_read_scale(struct mt6375_priv *priv, int chan, int *val1, 
 	case MT6375_ADC_VBATMON:
 	case MT6375_ADC_VSYS:
 	case MT6375_ADC_VBAT:
-	case MT6375_ADC_VREFTS:
-	case MT6375_ADC_TS:
 		*val1 = 1250;
 		return IIO_VAL_INT;
+	case MT6375_ADC_VREFTS:
+	case MT6375_ADC_TS:
+		/* In mV, as the thermistor on this input needs it */
+		*val1 = 1;
+		*val2 = 250000;
+		return IIO_VAL_INT_PLUS_MICRO;
 	case MT6375_ADC_CHGVIN:
 		*val1 = 6250;
 		return IIO_VAL_INT;
