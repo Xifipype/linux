@@ -16,6 +16,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
@@ -78,8 +79,20 @@
 #define PPS_TPORT_MIN		0
 #define PPS_TPORT_COOL		450
 #define PPS_TPORT_MAX		500
-/* No charging at all through a connector this hot until it is cool again */
+/*
+ * No charging at all through a connector this hot until it is cool again. The
+ * same holds for one that is warmer than the battery and gets hot quickly, like
+ * from dirt between its contacts.
+ */
 #define PPS_TPORT_HOT		530
+#define PPS_TPORT_FAST_MIN	300
+#define PPS_TPORT_FAST_OVER	120	/* above the battery */
+#define PPS_TPORT_FAST_RISE	30	/* in PPS_TPORT_SAMPLES loops */
+#define PPS_TPORT_FAST_COOL	60	/* above the battery */
+#define PPS_TPORT_SAMPLES	3
+/* Two readings that differ by more than this, or any above that: no short */
+#define PPS_TPORT_NOISE		20
+#define PPS_TPORT_VALID_MAX	1000
 
 /* What the source has to be at before the main charger may use it again */
 #define PPS_VBUS_FIXED_MAX_UV	5500000
@@ -125,6 +138,7 @@ struct pps_charger {
 	struct iio_channel *vsys;
 	struct iio_channel *vbus;
 	struct thermal_zone_device *port;
+	struct gpio_desc *vbus_short;
 	struct notifier_block psy_nb;
 	struct notifier_block pm_nb;
 	struct delayed_work work;
@@ -132,6 +146,10 @@ struct pps_charger {
 	bool running;
 	bool hiz;		/* the main charger is off */
 	bool port_hot;
+	bool port_fast;		/* it got hot quickly */
+	bool shorted;		/* VBUS is connected to ground */
+	int tport_old[PPS_TPORT_SAMPLES];
+	unsigned int port_samples;
 	bool blocked;		/* no fast charging until the next plug-in */
 	int tries;
 	unsigned long online;	/* when there was a source */
@@ -208,6 +226,71 @@ static int pps_get_port_temp(struct pps_charger *pc, int *temp)
 	*temp = mdeg / 100;
 
 	return 0;
+}
+
+/*
+ * Look for a connector that is hot or gets hot quickly. It has to cool down
+ * then, and there is no fast charging until the next plug-in.
+ */
+static void pps_charger_check_port(struct pps_charger *pc, int tport, bool online)
+{
+	int i, tbat, again, over = 0, rise;
+	bool valid = tport >= PPS_TPORT_MIN;
+
+	if (valid && !pps_get(pc->battery, POWER_SUPPLY_PROP_TEMP, &tbat))
+		over = tport - tbat;
+
+	if (pc->port_hot) {
+		if ((!online && !pc->shorted) ||
+		    (valid && tport < PPS_TPORT_MAX &&
+		     (!pc->port_fast || over <= PPS_TPORT_FAST_COOL))) {
+			dev_info(pc->dev, "USB connector is good again\n");
+			pc->port_hot = false;
+			pc->port_fast = false;
+			pc->port_samples = 0;
+		}
+		return;
+	}
+	if (!online) {
+		pc->port_samples = 0;
+		return;
+	}
+	if (!valid)
+		return;
+
+	/* The oldest sample is at the index of the next one */
+	i = pc->port_samples++ % PPS_TPORT_SAMPLES;
+	rise = pc->port_samples > PPS_TPORT_SAMPLES ? tport - pc->tport_old[i] : 0;
+	pc->tport_old[i] = tport;
+
+	if (tport > PPS_TPORT_FAST_MIN && over > PPS_TPORT_FAST_OVER &&
+	    rise > PPS_TPORT_FAST_RISE)
+		pc->port_fast = true;
+	else if (tport < PPS_TPORT_HOT)
+		return;
+
+	/* A single wrong reading is no reason */
+	if (pps_get_port_temp(pc, &again) || abs(again - tport) > PPS_TPORT_NOISE) {
+		pc->port_fast = false;
+		return;
+	}
+	dev_warn(pc->dev, "USB connector %s (%d.%d degC), charging stopped\n",
+		 pc->port_fast ? "gets hot" : "is hot", tport / 10, tport % 10);
+	pc->port_hot = true;
+	pc->blocked = true;
+}
+
+/*
+ * Turning off the charger does not help against a current between the contacts
+ * of the connector. Connect VBUS to ground, so that the source turns off.
+ */
+static void pps_charger_short_vbus(struct pps_charger *pc, bool on)
+{
+	if (!pc->vbus_short || pc->shorted == on)
+		return;
+
+	gpiod_set_value_cansleep(pc->vbus_short, on);
+	pc->shorted = on;
 }
 
 static int pps_charger_isolate(struct pps_charger *pc)
@@ -309,7 +392,7 @@ static bool pps_charger_can_start(struct pps_charger *pc, int tport, int *vbat)
 {
 	int type, soc, tbat, health;
 
-	if (pc->blocked || time_before(jiffies, pc->earliest) ||
+	if (pc->blocked ||
 	    pps_get(pc->source, POWER_SUPPLY_PROP_USB_TYPE, &type) ||
 	    (type != POWER_SUPPLY_USB_TYPE_PD_PPS &&
 	     type != POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS))
@@ -516,28 +599,32 @@ static const char *pps_charger_regulate(struct pps_charger *pc, int tport)
 static void pps_charger_work(struct work_struct *work)
 {
 	struct pps_charger *pc = container_of(work, struct pps_charger, work.work);
-	int ret, online, vbat, tport, delay = PPS_IDLE_MS;
+	int ret, online, vbat, tport, delay = PPS_LOOP_MS;
 	const char *reason;
+
+	if (pps_get(pc->source, POWER_SUPPLY_PROP_ONLINE, &online))
+		online = 0;
 
 	/* A sensor that does not work counts as a temperature out of range */
 	if (pps_get_port_temp(pc, &tport))
 		tport = PPS_TPORT_MIN - 1;
+	pps_charger_check_port(pc, tport, online);
 
 	if (pc->running) {
-		reason = pps_charger_regulate(pc, tport);
+		reason = pc->port_hot ? "connector is hot" :
+					pps_charger_regulate(pc, tport);
 		if (!reason) {
 			pc->online = jiffies;
-			delay = PPS_LOOP_MS;
 			goto out;
 		}
 		dev_info(pc->dev, "fast charging stopped: %s\n", reason);
 		pps_charger_stop(pc);
 		pc->earliest = jiffies + msecs_to_jiffies(PPS_PAUSE_MS);
+		if (pps_get(pc->source, POWER_SUPPLY_PROP_ONLINE, &online))
+			online = 0;
 	}
 
-	if (pps_get(pc->source, POWER_SUPPLY_PROP_ONLINE, &online))
-		online = 0;
-	if (online) {
+	if (online || pc->shorted) {
 		pc->online = jiffies;
 	} else if (time_after(jiffies, pc->online +
 				       msecs_to_jiffies(PPS_UNPLUG_MS))) {
@@ -546,19 +633,17 @@ static void pps_charger_work(struct work_struct *work)
 		pc->earliest = jiffies;
 	}
 
-	if (!online || tport < PPS_TPORT_COOL) {
-		pc->port_hot = false;
-	} else if (tport >= PPS_TPORT_HOT && !pc->port_hot) {
-		dev_warn(pc->dev, "USB connector is hot, charging stopped\n");
-		pc->port_hot = true;
-	}
 	if (pc->port_hot && !pc->hiz)
 		pps_charger_isolate(pc);
+	pps_charger_short_vbus(pc, pc->port_hot && (pc->shorted ||
+						    tport < PPS_TPORT_VALID_MAX));
 
 	if (pps_charger_release(pc)) {
 		delay = PPS_RELEASE_MS;
 		goto out;
 	}
+	if (pc->port_hot)
+		goto out;
 	if (!online) {
 		if (!pc->blocked && !pc->tries)
 			return;
@@ -566,8 +651,12 @@ static void pps_charger_work(struct work_struct *work)
 		goto out;
 	}
 
-	if (pc->port_hot || !pps_charger_can_start(pc, tport, &vbat))
+	if (time_before(jiffies, pc->earliest))
 		goto out;
+	if (!pps_charger_can_start(pc, tport, &vbat)) {
+		pc->earliest = jiffies + msecs_to_jiffies(PPS_IDLE_MS);
+		goto out;
+	}
 
 	if (pc->tries >= PPS_TRIES) {
 		pc->blocked = true;
@@ -581,7 +670,6 @@ static void pps_charger_work(struct work_struct *work)
 		pc->earliest = jiffies + msecs_to_jiffies(PPS_PAUSE_MS);
 	} else {
 		dev_info(pc->dev, "fast charging started\n");
-		delay = PPS_LOOP_MS;
 	}
 
 out:
@@ -595,13 +683,12 @@ static int pps_charger_psy_notify(struct notifier_block *nb, unsigned long event
 	struct pps_charger *pc = container_of(nb, struct pps_charger, psy_nb);
 
 	/*
-	 * While running, a look every 500 ms is enough: against what is faster
+	 * With a source, a look every 500 ms is enough: against what is faster
 	 * the pump protects itself. Without a pump this can be the one.
 	 */
-	if (event == PSY_EVENT_PROP_CHANGED && !READ_ONCE(pc->running) &&
-	    (data == pc->source || !pc->pump))
-		mod_delayed_work(system_long_wq, &pc->work,
-				 msecs_to_jiffies(PPS_LOOP_MS));
+	if (event == PSY_EVENT_PROP_CHANGED && (data == pc->source || !pc->pump))
+		queue_delayed_work(system_long_wq, &pc->work,
+				   msecs_to_jiffies(PPS_LOOP_MS));
 
 	return NOTIFY_OK;
 }
@@ -684,6 +771,10 @@ static int pps_charger_probe(struct platform_device *pdev)
 	if (IS_ERR(pc->vbus))
 		return dev_err_probe(dev, PTR_ERR(pc->vbus), "no vbus\n");
 
+	pc->vbus_short = devm_gpiod_get_optional(dev, "vbus-short", GPIOD_OUT_LOW);
+	if (IS_ERR(pc->vbus_short))
+		return dev_err_probe(dev, PTR_ERR(pc->vbus_short), "no vbus-short\n");
+
 	/* The main charger may have been left off */
 	pc->hiz = true;
 	pc->earliest = jiffies;
@@ -713,6 +804,7 @@ static void pps_charger_remove(struct platform_device *pdev)
 	unregister_pm_notifier(&pc->pm_nb);
 	power_supply_unreg_notifier(&pc->psy_nb);
 	pps_charger_quiesce(pc);
+	pps_charger_short_vbus(pc, false);
 	pc->port_hot = false;
 	pps_charger_release(pc);
 	if (pc->pump)
