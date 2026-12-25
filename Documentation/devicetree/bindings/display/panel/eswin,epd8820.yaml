@@ -40,6 +40,10 @@ properties:
 
   port: true
 
+  "#cooling-cells":
+    const: 2
+    description: States of the brightness limit
+
 required:
   - compatible
   - reg
@@ -66,6 +70,8 @@ examples:
             vddi-en-gpios = <&pio 32 GPIO_ACTIVE_HIGH>;
             dvdd-en-gpios = <&pio 193 GPIO_ACTIVE_HIGH>;
             vci-en-gpios = <&pio 194 GPIO_ACTIVE_HIGH>;
+
+            #cooling-cells = <2>;
 
             port {
                 endpoint {
