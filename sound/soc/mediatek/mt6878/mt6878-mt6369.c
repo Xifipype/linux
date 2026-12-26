@@ -73,6 +73,16 @@ SND_SOC_DAILINK_DEFS(i2s_in4,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(speech_playback,
+	DAILINK_COMP_ARRAY(COMP_CPU("DL2")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(speech_capture,
+	DAILINK_COMP_ARRAY(COMP_CPU("UL4")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct snd_soc_dai_link_component i2s_out4_spk_codec;
 
 /*
@@ -366,6 +376,27 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 		.ignore_suspend = 1,
 		.be_hw_params_fixup = mt6878_i2s_out4_hw_params_fixup,
 		SND_SOC_DAILINK_REG(i2s_in4),
+	},
+	/* both directions of a call for a headset that is not on the codec */
+	{
+		.name = "Speech_Playback",
+		.stream_name = "Speech_Playback",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
+			    SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		.dpcm_merged_rate = 1,
+		SND_SOC_DAILINK_REG(speech_playback),
+	},
+	{
+		.name = "Speech_Capture",
+		.stream_name = "Speech_Capture",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
+			    SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		.dpcm_merged_rate = 1,
+		SND_SOC_DAILINK_REG(speech_capture),
 	},
 };
 
