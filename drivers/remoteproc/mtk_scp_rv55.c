@@ -131,6 +131,7 @@
 #define SCP_SENSOR_TYPE_GEOMAG_ROTATION	20	/* fusion: geomagnetic rotation (no gyro) */
 #define SCP_SENSOR_TYPE_TILT		22	/* fusion: tilt-detector event */
 #define SCP_SENSOR_TYPE_WAKE		23	/* fusion: wake-gesture event */
+#define SCP_SENSOR_TYPE_PICK_UP		25	/* fusion: pick-up-gesture event */
 #define SCP_SENSOR_TYPE_DEV_ORIENT	27	/* fusion: device-orientation quadrant */
 #define SCP_SENSOR_TYPE_SAR		72
 
@@ -326,6 +327,7 @@ struct scp_mbox {
 	struct mt6878_scp *scp;
 	void __iomem *base;
 	int id;
+	int irq;
 };
 
 struct mt6878_scp {
@@ -353,6 +355,7 @@ struct mt6878_scp {
 	/* live DATA-ring drain */
 	struct work_struct drain;
 	u32 data_wp;
+	bool irq_wake;			/* an event may end the system sleep */
 
 	/* IIO devices, one per physical sensor (indexed by scp_sensor_table) */
 	struct scp_sensor *sensors;
@@ -626,7 +629,7 @@ static const struct iio_chan_spec scp_tilt_channels[] = {
 	},
 };
 
-/* wake-gesture: a one-shot trigger like significant-motion, as a rising gesture */
+/* wake and pick-up: one-shot triggers like significant-motion, as a rising gesture */
 static const struct iio_event_spec scp_wake_event = {
 	.type = IIO_EV_TYPE_GESTURE,
 	.dir = IIO_EV_DIR_RISING,
@@ -721,6 +724,7 @@ static const struct scp_sensor_desc scp_sensor_table[] = {
 	SCP_EVENT(SCP_SENSOR_TYPE_SIGNIFICANT, "mtk-scp-significant-motion", scp_sigmotion_channels),
 	SCP_EVENT(SCP_SENSOR_TYPE_TILT,        "mtk-scp-tilt",              scp_tilt_channels),
 	SCP_EVENT(SCP_SENSOR_TYPE_WAKE,        "mtk-scp-wake-gesture",      scp_wake_channels),
+	SCP_EVENT(SCP_SENSOR_TYPE_PICK_UP,     "mtk-scp-pick-up",           scp_wake_channels),
 };
 
 #define SCP_NR_SENSORS ARRAY_SIZE(scp_sensor_table)
@@ -1587,6 +1591,7 @@ static int mt6878_scp_request_mbox(struct platform_device *pdev,
 				       dev_name(dev), &scp->mbox[i]);
 		if (ret)
 			return dev_err_probe(dev, ret, "request %s irq\n", name);
+		scp->mbox[i].irq = irq;
 	}
 
 	/* IPC doorbells (optional, masked on first fire) */
@@ -1753,14 +1758,16 @@ static void mt6878_scp_remove(struct platform_device *pdev)
 }
 
 /*
- * None of the sensors is a wake-up source, but every sample a streaming one
- * delivers raises the SCP IPC request to the SPM, which then wakes the whole
- * system: stop them for the system sleep and start them again afterwards. The
- * users keep their references, so the sensors are invisible to them.
+ * Every sample a streaming sensor delivers raises the SCP IPC request to the
+ * SPM, which then wakes the whole system: stop them for the system sleep and
+ * start them again afterwards. The users keep their references, so this is
+ * invisible to them. Event sensors only report what they are armed for. They
+ * go on, and wake the system.
  */
 static int mt6878_scp_suspend(struct device *dev)
 {
 	struct mt6878_scp *scp = dev_get_drvdata(dev);
+	bool armed = false;
 	int i;
 
 	if (!atomic_read(&scp->sensor_ready))
@@ -1770,11 +1777,15 @@ static int mt6878_scp_suspend(struct device *dev)
 		struct scp_sensor *s = &scp->sensors[i];
 
 		mutex_lock(&s->en_lock);
-		if (s->users)
+		if (s->users && s->desc->event)
+			armed = true;
+		else if (s->users)
 			scp_sensor_stop(s);
 		mutex_unlock(&s->en_lock);
 	}
 	flush_work(&scp->drain);
+	if (armed && !enable_irq_wake(scp->mbox[SCP_SENSOR_MBOX].irq))
+		scp->irq_wake = true;
 	return 0;
 }
 
@@ -1786,11 +1797,15 @@ static int mt6878_scp_resume(struct device *dev)
 	if (!atomic_read(&scp->sensor_ready))
 		return 0;
 
+	if (scp->irq_wake)
+		disable_irq_wake(scp->mbox[SCP_SENSOR_MBOX].irq);
+	scp->irq_wake = false;
+
 	for (i = 0; i < SCP_NR_SENSORS; i++) {
 		struct scp_sensor *s = &scp->sensors[i];
 
 		mutex_lock(&s->en_lock);
-		if (s->users) {
+		if (s->users && !s->desc->event) {
 			ret = scp_sensor_start(s);
 			if (ret)
 				dev_warn(dev, "cannot restart %s: %d\n",
