@@ -236,6 +236,8 @@ static const struct ccci_bus_prot md_bus_prot[] = {
 #define CCCI_FS_TX			15
 #define CCCI_RPC_RX			32
 #define CCCI_RPC_TX			33
+#define CCCI_WIFI_PROXY_RX		187
+#define CCCI_WIFI_PROXY_TX		188
 #define CCCI_MAX_CH			512
 
 #define MD_INIT_START_BOOT		0
@@ -535,6 +537,9 @@ static const struct ccci_port ccci_port_cfg[] = {
 	{ .name = "ccci_at2",    .rx_ch = 38,  .tx_ch = 40,  .txq = 1 },
 	{ .name = "ccci_mipc0",  .rx_ch = 214, .tx_ch = 215, .txq = 5 },
 	{ .name = "ccci_mipc1",  .rx_ch = 216, .tx_ch = 217, .txq = 5 },
+	/* packet filters and frames of the WiFi calling tunnel */
+	{ .name = "ccci_wifi_proxy", .rx_ch = CCCI_WIFI_PROXY_RX,
+	  .tx_ch = CCCI_WIFI_PROXY_TX, .txq = 1 },
 };
 
 struct mtk_ccci {
@@ -1643,7 +1648,8 @@ static __poll_t ccci_port_poll(struct file *file, poll_table *wait)
  * The RPC server maps the DRDI region: it copies the RF parameter sets of
  * this board variant from the modem image there when the modem asks for it.
  * The speech daemon maps a region for the data of the modem and one for the
- * parameters of its speech processing. The offset counts these in pages.
+ * parameters of its speech processing. The WiFi calling daemon maps a ring
+ * for the packets the modem wants to see. The offset counts these in pages.
  */
 static int ccci_port_mmap(struct file *file, struct vm_area_struct *vma)
 {
@@ -1658,6 +1664,8 @@ static int ccci_port_mmap(struct file *file, struct vm_area_struct *vma)
 		id = SMEM_RAW_AUDIO;
 	else if (port->rx_ch == CCCI_AUDIO_RX && vma->vm_pgoff == 1)
 		id = SMEM_RAW_USIP;
+	else if (port->rx_ch == CCCI_WIFI_PROXY_RX && vma->vm_pgoff == 0)
+		id = SMEM_MD_WIFI_PROXY;
 	else
 		return -EINVAL;
 
