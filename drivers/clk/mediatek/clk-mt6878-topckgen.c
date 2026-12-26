@@ -1767,6 +1767,7 @@ static const struct mtk_clk_desc topck_desc = {
 	.num_mux_clks = ARRAY_SIZE(top_muxes),
 	.composite_clks = top_aud_divs,
 	.num_composite_clks = ARRAY_SIZE(top_aud_divs),
+	.num_ids = CLK_TOP_NR_CLK,
 };
 
 static const struct of_device_id of_match_clk_mt6878_ck[] = {

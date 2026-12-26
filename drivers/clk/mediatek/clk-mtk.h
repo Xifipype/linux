@@ -260,6 +260,8 @@ struct mtk_clk_desc {
 	unsigned int mfg_clk_idx;
 
 	bool need_runtime_pm;
+	/* highest ID + 1, if there are IDs without a clock */
+	int num_ids;
 };
 
 int mtk_clk_pdev_probe(struct platform_device *pdev);
