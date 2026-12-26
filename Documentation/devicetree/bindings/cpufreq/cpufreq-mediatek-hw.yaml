@@ -30,6 +30,10 @@ properties:
       each frequency domain. Each entry corresponds to
       a register bank for each frequency domain present.
 
+  interconnects:
+    maxItems: 1
+    description: Path from the CPUs to the DRAM
+
   "#performance-domain-cells":
     description:
       Number of cells in a performance domain specifier.
