@@ -43,9 +43,14 @@
 #define FTS_REG_FW_VER			0xA6
 #define FTS_REG_VENDOR_ID		0xA8
 #define FTS_REG_PRE_RESET		0xB6
+#define FTS_REG_FINGER_EN		0xCF
+#define FTS_FINGER_EN			0x02
 #define FTS_REG_GESTURE_EN		0xD0
 #define FTS_REG_GESTURE_ID		0xD3
 #define FTS_GESTURE_DOUBLE_TAP		0x24
+#define FTS_REG_FINGER_DATA		0xE1
+#define FTS_FINGER_DATA_LEN		9
+#define FTS_FINGER_EVENT		0x26
 
 #define FT3683G_CHIP_ID_H		0x56
 #define FT3683G_CHIP_ID_L		0x72
@@ -65,6 +70,7 @@ struct ft3683g_ts {
 	struct spi_device *spi;
 	struct mtk_chip_config mtk_cfg;
 	struct input_dev *input;
+	struct input_dev *finger_input;
 	struct touchscreen_properties prop;
 	struct regulator *vdd;
 	struct gpio_desc *dvdd_gpio;
@@ -81,7 +87,9 @@ struct ft3683g_ts {
 	struct mutex state_lock;	/* protects the states below */
 	bool charger;
 	bool asleep;
-	bool gesture;		/* asleep, but still looks for the double tap */
+	bool gesture;		/* asleep, but still looks for gestures */
+	bool finger;		/* looks for a finger on the fingerprint sensor */
+	bool finger_down;
 };
 
 static u16 ft3683g_crc_kermit(const u8 *data, size_t len)
@@ -263,32 +271,40 @@ static void ft3683g_stop(void *data)
 		ft3683g_power_off(ts);
 }
 
-/* Only the double tap may wake the system */
-static void ft3683g_select_gesture(struct ft3683g_ts *ts)
-{
-	static const u8 mask[][2] = {
-		{ 0xD1, BIT(FTS_GESTURE_DOUBLE_TAP - 0x20) },
-		{ 0xD2, 0 }, { 0xD5, 0 }, { 0xD6, 0 }, { 0xD7, 0 }, { 0xD8, 0 },
-	};
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(mask); i++)
-		ft3683g_write(ts, mask[i], sizeof(mask[i]));
-}
-
-static int ft3683g_set_gesture_mode(struct ft3683g_ts *ts, bool on)
+static int ft3683g_set_mode(struct ft3683g_ts *ts, u8 reg, u8 mode)
 {
 	u8 val;
 	int i;
 
 	for (i = 0; i < 5; i++) {
-		ft3683g_write_reg(ts, FTS_REG_GESTURE_EN, on);
+		ft3683g_write_reg(ts, reg, mode);
 		usleep_range(1000, 2000);
-		if (!ft3683g_read_reg(ts, FTS_REG_GESTURE_EN, &val) && val == on)
+		if (!ft3683g_read_reg(ts, reg, &val) && val == mode)
 			return 0;
 	}
 
 	return -EIO;
+}
+
+/* Only the double tap and a finger on the fingerprint sensor may wake */
+static int ft3683g_gesture_mode(struct ft3683g_ts *ts)
+{
+	bool tap = device_may_wakeup(&ts->spi->dev);
+	const u8 mask[][2] = {
+		{ 0xD1, tap ? BIT(FTS_GESTURE_DOUBLE_TAP - 0x20) : 0 },
+		{ 0xD2, 0 }, { 0xD5, 0 }, { 0xD6, 0 }, { 0xD7, 0 }, { 0xD8, 0 },
+	};
+	int i;
+
+	ts->finger = device_may_wakeup(&ts->finger_input->dev) &&
+		     !ft3683g_set_mode(ts, FTS_REG_FINGER_EN, FTS_FINGER_EN);
+	if (!tap && !ts->finger)
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(mask); i++)
+		ft3683g_write(ts, mask[i], sizeof(mask[i]));
+
+	return ft3683g_set_mode(ts, FTS_REG_GESTURE_EN, 1);
 }
 
 /* Slots which were not reported since the last sync are released */
@@ -347,7 +363,8 @@ static void ft3683g_report_gesture(struct ft3683g_ts *ts)
 {
 	u8 gesture;
 
-	if (ft3683g_read_reg(ts, FTS_REG_GESTURE_ID, &gesture) ||
+	if (!device_may_wakeup(&ts->spi->dev) ||
+	    ft3683g_read_reg(ts, FTS_REG_GESTURE_ID, &gesture) ||
 	    gesture != FTS_GESTURE_DOUBLE_TAP)
 		return;
 
@@ -357,33 +374,69 @@ static void ft3683g_report_gesture(struct ft3683g_ts *ts)
 	input_sync(ts->input);
 }
 
-static irqreturn_t ft3683g_irq_thread(int irq, void *data)
+static void ft3683g_set_finger(struct ft3683g_ts *ts, bool down)
 {
-	struct ft3683g_ts *ts = data;
-	u8 etype;
-	int ret;
+	ts->finger_down = down;
+	input_report_key(ts->finger_input, KEY_WAKEUP, down);
+	input_sync(ts->finger_input);
+}
 
-	if (ts->gesture) {
-		ft3683g_report_gesture(ts);
-		return IRQ_HANDLED;
+/* Returns true if the interrupt came from the fingerprint sensor */
+static bool ft3683g_report_finger(struct ft3683g_ts *ts)
+{
+	u8 buf[FTS_FINGER_DATA_LEN];
+	bool event;
+
+	if (ft3683g_read(ts, FTS_REG_FINGER_DATA, buf, sizeof(buf)))
+		return false;
+
+	event = buf[1] == FTS_FINGER_EVENT;
+	if (event)
+		ft3683g_set_finger(ts, !buf[8]);
+
+	/* A finger that woke the display is followed until it is lifted */
+	if (!ts->gesture && (!event || buf[8])) {
+		ft3683g_set_finger(ts, false);
+		ts->finger = false;
+		ft3683g_write_reg(ts, FTS_REG_FINGER_EN, 0);
 	}
 
-	ret = ft3683g_read(ts, FTS_REG_TOUCH_DATA, ts->touch_buf,
-			   FTS_TOUCH_DATA_LEN_V2);
-	if (ret)
-		return IRQ_HANDLED;
+	return event;
+}
+
+static void ft3683g_handle_event(struct ft3683g_ts *ts)
+{
+	u8 etype;
+
+	if (ft3683g_read(ts, FTS_REG_TOUCH_DATA, ts->touch_buf,
+			 FTS_TOUCH_DATA_LEN_V2))
+		return;
 
 	/* The firmware has restarted */
 	if (ts->touch_buf[1] == 0xff && ts->touch_buf[2] == 0xff &&
 	    ts->touch_buf[3] == 0xff && ts->touch_buf[4] == 0xff) {
+		if (ts->gesture)
+			ft3683g_gesture_mode(ts);
 		ft3683g_sync(ts);
-		return IRQ_HANDLED;
+		return;
+	}
+
+	if (ts->finger && ft3683g_report_finger(ts) && ts->gesture)
+		return;
+
+	if (ts->gesture) {
+		ft3683g_report_gesture(ts);
+		return;
 	}
 
 	etype = (ts->touch_buf[1] >> 4) & 0x0f;
 	if (etype == FTS_TOUCH_ETYPE_DEFAULT || etype == FTS_TOUCH_ETYPE_V2)
 		ft3683g_report(ts, ts->touch_buf);
+}
 
+static irqreturn_t ft3683g_irq_thread(int irq, void *data)
+{
+	ft3683g_handle_event(data);
 	return IRQ_HANDLED;
 }
 
@@ -396,16 +449,16 @@ static void ft3683g_sleep(struct ft3683g_ts *ts)
 
 	ts->asleep = true;
 	disable_irq(ts->spi->irq);
-	if (device_may_wakeup(&ts->spi->dev)) {
-		ft3683g_select_gesture(ts);
-		ts->gesture = !ft3683g_set_gesture_mode(ts, true);
-	}
+	ts->gesture = !ft3683g_gesture_mode(ts);
 	if (ts->gesture) {
 		enable_irq_wake(ts->spi->irq);
 		enable_irq(ts->spi->irq);
 	} else {
+		ts->finger = false;
 		ft3683g_power_off(ts);
 	}
+	if (!ts->finger)
+		ft3683g_set_finger(ts, false);
 	ft3683g_sync(ts);
 }
 
@@ -422,10 +475,14 @@ static int ft3683g_wake(struct ft3683g_ts *ts)
 		disable_irq(ts->spi->irq);
 		disable_irq_wake(ts->spi->irq);
 		ts->gesture = false;
-		ft3683g_assert_reset(ts);
-		gpiod_set_value_cansleep(ts->reset_gpio, 0);
-		msleep(50);
-		ft3683g_set_gesture_mode(ts, false);
+		/* A reset would lose a finger that is still on the sensor */
+		if (!ts->finger_down) {
+			ts->finger = false;
+			ft3683g_assert_reset(ts);
+			gpiod_set_value_cansleep(ts->reset_gpio, 0);
+			msleep(50);
+		}
+		ft3683g_set_mode(ts, FTS_REG_GESTURE_EN, 0);
 	} else {
 		ret = ft3683g_power_on(ts, 50);
 		if (ret)
@@ -604,6 +661,14 @@ static int ft3683g_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(dev, ret, "input_mt_init_slots failed\n");
 
+	ts->finger_input = devm_input_allocate_device(dev);
+	if (!ts->finger_input)
+		return -ENOMEM;
+
+	ts->finger_input->name = "FocalTech FT3683G Fingerprint Area";
+	ts->finger_input->id.bustype = BUS_SPI;
+	input_set_capability(ts->finger_input, EV_KEY, KEY_WAKEUP);
+
 	ret = devm_request_threaded_irq(dev, spi->irq, NULL, ft3683g_irq_thread,
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 					dev_name(dev), ts);
@@ -622,6 +687,10 @@ static int ft3683g_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register input device\n");
 
+	ret = input_register_device(ts->finger_input);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register input device\n");
+
 	if (IS_ENABLED(CONFIG_POWER_SUPPLY)) {
 		INIT_WORK(&ts->charger_work, ft3683g_charger_work);
 		ts->psy_nb.notifier_call = ft3683g_psy_changed;
@@ -634,8 +703,9 @@ static int ft3683g_probe(struct spi_device *spi)
 		queue_work(system_freezable_wq, &ts->charger_work);
 	}
 
-	/* Double tap to wake is off until user space asks for it */
+	/* Double tap and finger to wake are off until user space asks for them */
 	device_set_wakeup_capable(dev, true);
+	device_set_wakeup_capable(&ts->finger_input->dev, true);
 
 	dev_info(dev, "FT3683G ready (id=%02x:%02x fw=%#02x vendor=%#02x)\n",
 		 idh, idl, fw_ver, vendor);
@@ -658,7 +728,7 @@ static int ft3683g_resume(struct device *dev)
 	struct ft3683g_ts *ts = dev_get_drvdata(dev);
 
 	if (ts->gesture) {
-		ft3683g_report_gesture(ts);
+		ft3683g_handle_event(ts);
 		enable_irq(ts->spi->irq);
 	}
 
