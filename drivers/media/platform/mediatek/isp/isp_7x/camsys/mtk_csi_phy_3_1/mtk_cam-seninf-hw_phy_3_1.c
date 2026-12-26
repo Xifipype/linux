@@ -6,7 +6,7 @@
  * Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
  *
  * The register sequences follow the vendor mtk_csi_phy_3_1 implementation.
- * Only the D-PHY receiver is supported.
+ * D-PHY and C-PHY receivers are supported.
  */
 
 #include <linux/bitfield.h>
@@ -15,6 +15,7 @@
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <media/mipi-csi2.h>
+#include <media/v4l2-common.h>
 
 #include "mtk_cam-seninf.h"
 #include "mtk_cam-seninf-hw.h"
@@ -172,14 +173,24 @@ static u32 seninf_bpp(struct seninf_ctx *ctx)
 	}
 }
 
-/* D-PHY bit rate of one data lane */
-static u64 dphy_lane_rate(struct seninf_ctx *ctx)
+/*
+ * Bit rate of one D-PHY lane or symbol rate of one C-PHY trio, 0 if unknown.
+ * The pixel rate of the sensor is only a fallback: it describes the pixel
+ * array and may differ from the rate on the link.
+ */
+static u64 csi_lane_rate(struct seninf_ctx *ctx)
 {
+	struct media_pad *pad = &ctx->sensor_sd->entity.pads[ctx->sensor_pad_idx];
+	/* seven C-PHY symbols carry 16 bits */
+	u32 mul = seninf_bpp(ctx) * (ctx->is_cphy ? 7 : 16);
+	s64 freq;
+
 	if (!ctx->num_data_lanes)
 		return 0;
 
-	return div_u64(ctx->mipi_pixel_rate * seninf_bpp(ctx),
-		       ctx->num_data_lanes);
+	freq = v4l2_get_link_freq(pad, mul, 2 * 16 * ctx->num_data_lanes);
+
+	return freq > 0 ? freq * 2 : 0;
 }
 
 int mtk_cam_seninf_init_iomem(struct seninf_ctx *ctx, void __iomem *if_base,
@@ -677,7 +688,7 @@ static void csirx_dphy_timing(struct seninf_ctx *ctx)
 		settle_ck = dphy_settle_cycles(clk, ctx->settle_delay_ck);
 
 	if (ctx->hs_trail_parameter) {
-		u64 mbps = div_u64(dphy_lane_rate(ctx), 1000000);
+		u64 mbps = div_u64(csi_lane_rate(ctx), 1000000);
 		u32 ns = mbps ? div64_u64(SENINF_HS_TRAIL_NS_MBPS, mbps) : 0;
 
 		if (ctx->hs_trail_parameter <= ns)
@@ -1017,7 +1028,7 @@ static int csirx_dphy_setting(struct seninf_ctx *ctx)
 	void __iomem *b = ctx->reg_ana_csi_rx[ctx->port_b];
 	void __iomem *top = ctx->reg_ana_dphy_top[ctx->port];
 	u32 lanes = ctx->num_data_lanes;
-	u64 rate = dphy_lane_rate(ctx);
+	u64 rate = csi_lane_rate(ctx);
 	u32 rx_en = readl(top + DPHY_RX_HS_RX_EN_SW);
 	u32 lpf;
 	int i, ret;
@@ -1071,17 +1082,6 @@ static int csirx_dphy_setting(struct seninf_ctx *ctx)
 	writel(0xf, top + DPHY_RX_IRQ_EN);
 
 	return 0;
-}
-
-static u64 cphy_symbol_rate(struct seninf_ctx *ctx)
-{
-	u64 rate = ctx->mipi_pixel_rate * 10 * 7;
-
-	if (!ctx->num_data_lanes)
-		return 0;
-
-	do_div(rate, ctx->num_data_lanes * 16);
-	return rate;
 }
 
 static void csirx_phy_a_cphy_rate(void __iomem *base, u64 rate)
@@ -1145,10 +1145,10 @@ static int csirx_cphy_setting(struct seninf_ctx *ctx)
 	void __iomem *dphy = ctx->reg_ana_dphy_top[ctx->port];
 	void __iomem *cphy = ctx->reg_ana_cphy_top[ctx->port];
 	u32 lanes = ctx->num_data_lanes;
-	u64 rate = cphy_symbol_rate(ctx);
+	u64 rate = csi_lane_rate(ctx);
 	u32 dummy_num = (ctx->is_4d1c && lanes > 1) ? 4 : 6;
 
-	if (rate >= 4500000000ULL) {
+	if (!rate || rate >= 4500000000ULL) {
 		dev_err(ctx->dev, "C-PHY symbol rate %llu sps not supported\n",
 			rate);
 		return -EINVAL;
