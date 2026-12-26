@@ -461,7 +461,7 @@ static int mtk_cam_seninf_get_fmt(struct v4l2_subdev *sd,
 
 static int config_hw(struct seninf_ctx *ctx)
 {
-	int i, intf, skip_mux_ctrl;
+	int i, intf, skip_mux_ctrl, ret;
 	int hs_pol, vs_pol, vc_sel, dt_sel, dt_en;
 	struct seninf_vcinfo *vcinfo;
 	struct seninf_vc *vc;
@@ -474,7 +474,9 @@ static int config_hw(struct seninf_ctx *ctx)
 
 	mtk_cam_seninf_set_vc(ctx, intf, vcinfo);
 
-	mtk_cam_seninf_set_csi_mipi(ctx);
+	ret = mtk_cam_seninf_set_csi_mipi(ctx);
+	if (ret)
+		return ret;
 
 	/* should set false */
 	hs_pol = 0;
