@@ -9,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/container_of.h>
+#include <linux/interconnect.h>
 #include <linux/iopoll.h>
 #include <linux/nvmem-provider.h>
 #include <linux/mailbox_client.h>
@@ -149,6 +150,9 @@
  */
 #define GPUEB_CPU_LATENCY_US		500
 #define GPUEB_POLL_US			50
+
+/* In kBps: at least the DDR3200 of the bootloader while the GPU is on */
+#define GPU_PEAK_BW			6600000
 
 #define MAX_OPP_NUM			70
 
@@ -295,6 +299,7 @@ struct mtk_mfg {
 	struct mtk_mfg_mbox *slp_mbox;
 	const struct mtk_mfg_variant *variant;
 	struct pm_qos_request qos;
+	struct icc_path *icc;
 };
 
 /**
@@ -944,9 +949,12 @@ static int mtk_mfg_power_on(struct generic_pm_domain *pd)
 	struct mtk_mfg *mfg = mtk_mfg_from_genpd(pd);
 	int ret;
 
+	icc_set_bw(mfg->icc, 0, GPU_PEAK_BW);
 	mtk_mfg_block_mcusys_off(mfg, true);
 	ret = __mtk_mfg_power_on(pd);
 	mtk_mfg_block_mcusys_off(mfg, false);
+	if (ret)
+		icc_set_bw(mfg->icc, 0, 0);
 
 	return ret;
 }
@@ -959,6 +967,8 @@ static int mtk_mfg_power_off(struct generic_pm_domain *pd)
 	mtk_mfg_block_mcusys_off(mfg, true);
 	ret = __mtk_mfg_power_off(pd);
 	mtk_mfg_block_mcusys_off(mfg, false);
+	if (!ret)
+		icc_set_bw(mfg->icc, 0, 0);
 
 	return ret;
 }
@@ -1150,6 +1160,10 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 	ret = devm_regulator_bulk_get(dev, data->num_regulators, mfg->gpu_regs);
 	if (ret)
 		return dev_err_probe(dev, ret, "Couldn't get GPU regulators\n");
+
+	mfg->icc = devm_of_icc_get(dev, NULL);
+	if (IS_ERR(mfg->icc))
+		return dev_err_probe(dev, PTR_ERR(mfg->icc), "Couldn't get DRAM path\n");
 
 	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
 	if (ret)
