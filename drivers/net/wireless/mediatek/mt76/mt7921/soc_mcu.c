@@ -13,6 +13,7 @@
 #include <linux/etherdevice.h>
 
 #include "mt7921.h"
+#include "../mt76_connac2_mac.h"
 #include "mcu.h"
 #include "soc.h"
 #include "soc_mcu.h"
@@ -860,6 +861,45 @@ static void mt7921_soc_fill_sta(struct mt792x_dev *dev, struct mt7921_legacy_sta
 			  0, 110) * 2;
 }
 
+/*
+ * Tell the modem how to send to the access point, for WiFi calling: the TX
+ * descriptor that goes in front of each of its Ethernet frames, as best
+ * effort until it fills in the TID.
+ *
+ * ponytail: no A-MSDU, which only matters for more than speech and messages.
+ * It would take the event about the block ack session to set it.
+ */
+static void mt7921_soc_mddp_sta(struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+				struct mt76_wcid *wcid)
+{
+	struct mt76_vif_link *mvif = &((struct mt792x_vif *)vif->drv_priv)->bss_conf.mt76;
+	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+	struct mtk_mddp_sta msg = {
+		.wlan_idx = wcid->idx,
+		.bss_idx = mvif->idx,
+		.wmm_set = mvif->wmm_idx,
+	};
+	u8 qid = mvif->wmm_idx * MT76_CONNAC_MAX_WMM_SETS +
+		 mt76_connac_lmac_mapping(IEEE80211_AC_BE);
+	bool privacy = vif->bss_conf.bss &&
+		       (vif->bss_conf.bss->capability & WLAN_CAPABILITY_PRIVACY);
+
+	if (!wdev || !wdev->netdev)
+		return;
+
+	strscpy(msg.ifname, wdev->netdev->name);
+	ether_addr_copy(msg.addr, sta->addr);
+	ether_addr_copy(msg.local_addr, vif->addr);
+	msg.txd[0] = cpu_to_le32(FIELD_PREP(MT_TXD0_ETH_TYPE_OFFSET, 10) |
+				 FIELD_PREP(MT_TXD0_Q_IDX, qid));
+	msg.txd[1] = cpu_to_le32(MT_TXD1_LONG_FORMAT | MT_TXD1_ETH_802_3 | MT_TXD1_VTA |
+				 FIELD_PREP(MT_TXD1_WLAN_IDX, wcid->idx) |
+				 FIELD_PREP(MT_TXD1_OWN_MAC, mvif->omac_idx));
+	msg.txd[3] = cpu_to_le32(FIELD_PREP(MT_TXD3_REM_TX_COUNT, 30) |
+				 (privacy ? MT_TXD3_PROTECT_FRAME : 0));
+	mtk_mddp_wifi_sta_add(&msg);
+}
+
 /* UNI STA_REC_UPDATE: UPDATE/REMOVE_STA_RECORD or ADD_REMOVE_KEY */
 static int mt7921_soc_sta_rec(struct mt792x_dev *dev, struct sk_buff *skb)
 {
@@ -928,6 +968,8 @@ static int mt7921_soc_sta_rec(struct mt792x_dev *dev, struct sk_buff *skb)
 		goto out;
 
 	if (basic->conn_state == CONN_STATE_DISCONNECT) {
+		if (mt7921_soc_dev(dev)->mddp)
+			mtk_mddp_wifi_sta_remove(wlan_idx);
 		ret = mt7921_soc_remove_sta(dev, 0, wlan_idx, mvif->bss_conf.mt76.idx);
 		goto out;
 	}
@@ -938,8 +980,11 @@ static int mt7921_soc_sta_rec(struct mt792x_dev *dev, struct sk_buff *skb)
 				     &req, sizeof(req));
 
 	/* The firmware tracks the AP for power save once it is associated */
-	if (!ret && req.sta_state == LEGACY_STA_STATE_3 && vif->type == NL80211_IFTYPE_STATION)
+	if (!ret && req.sta_state == LEGACY_STA_STATE_3 && vif->type == NL80211_IFTYPE_STATION) {
+		if (mt7921_soc_dev(dev)->mddp)
+			mt7921_soc_mddp_sta(vif, sta, wcid);
 		ret = mt7921_soc_pm_bss(dev, vif, true);
+	}
 out:
 	rcu_read_unlock();
 

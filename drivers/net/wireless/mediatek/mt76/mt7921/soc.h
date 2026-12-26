@@ -5,6 +5,7 @@
 
 #include <linux/firmware.h>
 #include <linux/soc/mediatek/mtk-connsys.h>
+#include <linux/soc/mediatek/mtk-mddp.h>
 
 #include "mt7921.h"
 
@@ -45,6 +46,9 @@ struct mt7921_soc_dev {
 	/* Groups the host listens to, NULL for all, see configure_filter */
 	struct mt7921_soc_mc_list *mc;
 	bool suspended;
+	/* The modem has rings of its own, for WiFi calling */
+	bool mddp;
+	struct work_struct mddp_work;
 	int irq;
 	int ccif_irq;
 };
