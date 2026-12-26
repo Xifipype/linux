@@ -37,7 +37,8 @@
 #define ET5924A_MAX_REG_NO		0x10
 #define ET5924A_VSEL_MASK		0xff
 
-#define DEVICE_ID				0x0A
+#define DEVICE_ID_ET5924A		0x0A
+#define DEVICE_ID_DIO8016		0x04
 
 
 enum et5924a_regulators {
@@ -176,29 +177,40 @@ static void et5924a_reset(struct et5924a *et5924a)
 	usleep_range(10000, 11000);
 }
 
-
-static int et5924a_check_device_id(struct regmap *regmap, unsigned int reg, unsigned int expected_id)
+static void dio8016_reset(struct et5924a *et5924a)
 {
-    unsigned int device_id;
-    int ret;
+	gpiod_set_value_cansleep(et5924a->en_gpio, 1);	//set H
+	usleep_range(10000, 11000);
+	gpiod_set_value_cansleep(et5924a->en_gpio, 0);	//set L
+	usleep_range(10000, 11000);
+	gpiod_set_value_cansleep(et5924a->en_gpio, 1);	//set H
+	usleep_range(10000, 11000);
+}
 
-    // 读取设备ID
-    ret = regmap_read(regmap, reg, &device_id);
-    if (ret < 0) {
-        pr_info("Failed to read device ID: %d\n", ret);
-        return ret;
-    }
+static int et5924a_detect_chip(struct et5924a *et5924a)
+{
+	unsigned int device_id = 0;
+	int ret;
 
-    // 检查设备ID
-    if (device_id != expected_id) {
-        pr_info("Invalid device ID: 0x%02X, expected 0x%02X\n", device_id, expected_id);
-        return -ENODEV;
-    }
+	/* First try ET5924A (en_gpio ends LOW, CHIPID = 0x0A) */
+	et5924a_reset(et5924a);
+	ret = regmap_read(et5924a->regmap, ET5924A_CHIPID, &device_id);
+	if (ret == 0 && device_id == DEVICE_ID_ET5924A) {
+		dev_info(et5924a->dev, "ET5924A detected (ID: 0x%02X)\n", device_id);
+		return 0;
+	}
 
-    // 设备匹配成功
-    pr_info("Device (ID: 0x%02X) detected\n", device_id);
+	/* Second-source DIO8016 (en_gpio ends HIGH, CHIPID = 0x04) */
+	dio8016_reset(et5924a);
+	ret = regmap_read(et5924a->regmap, ET5924A_CHIPID, &device_id);
+	if (ret == 0 && (device_id == DEVICE_ID_DIO8016 || device_id == DEVICE_ID_ET5924A)) {
+		dev_info(et5924a->dev, "DIO8016/ET5924A detected (ID: 0x%02X)\n", device_id);
+		return 0;
+	}
 
-    return 0;
+	dev_err(et5924a->dev, "Failed to detect ET5924A/DIO8016 (ret=%d, id=0x%02X)\n",
+		ret, device_id);
+	return ret < 0 ? ret : -ENODEV;
 }
 
 static int et5924a_i2c_probe(struct i2c_client *client)
@@ -221,8 +233,6 @@ static int et5924a_i2c_probe(struct i2c_client *client)
 		return ret;
 	}
 
-	et5924a_reset(et5924a);
-
 	regulators = et5924a_reg;
 
 	i2c_set_clientdata(client, et5924a);
@@ -235,10 +245,9 @@ static int et5924a_i2c_probe(struct i2c_client *client)
 		return ret;
 	}
 
-	ret = et5924a_check_device_id(et5924a->regmap,ET5924A_CHIPID,DEVICE_ID);
-	if(ret < 0){
+	ret = et5924a_detect_chip(et5924a);
+	if (ret < 0)
 		return ret;
-	}
 
 	config.dev = &client->dev;
 	config.regmap = et5924a->regmap;

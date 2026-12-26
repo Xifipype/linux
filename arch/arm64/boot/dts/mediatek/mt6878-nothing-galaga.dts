@@ -11,6 +11,7 @@
 #include <dt-bindings/iio/adc/mediatek,mt6375_adc.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/mfd/mt6375.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/power/mediatek,mt6878-power.h>
@@ -37,6 +38,15 @@
 		dsc0 = &dsc0;
 		dsi0 = &dsi0;
 		serial0 = &uart0;
+	};
+
+	camera_common_dovdd: regulator-camera-common-dovdd {
+		compatible = "regulator-fixed";
+		regulator-name = "camera-common-dovdd";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pio 23 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
 	};
 
 	chosen {
@@ -653,6 +663,20 @@
 		};
 	};
 
+	cam0_mclk_pins: cam0-mclk-pins {
+		pins-mclk {
+			pinmux = <(MTK_PIN_NO(93) | 1)>;
+			drive-strength = <4>;
+		};
+	};
+
+	cam1_mclk_pins: cam1-mclk-pins {
+		pins-mclk {
+			pinmux = <(MTK_PIN_NO(96) | 1)>;
+			drive-strength = <4>;
+		};
+	};
+
 	spi3_pins_default: spi3-default-pins {
 		pins-spi {
 			pinmux = <PINMUX_GPIO68__FUNC_SPI3_CLK>,
@@ -1019,6 +1043,8 @@
 };
 
 &i2c3 {
+	#address-cells = <1>;
+	#size-cells = <0>;
 	status = "okay";
 
 	typec-mux@42 {
@@ -1030,6 +1056,35 @@
 		port {
 			fsa4480_mux: endpoint {
 				remote-endpoint = <&con_sbu>;
+			};
+		};
+	};
+
+	ldo_i2c3: regulator@28 {
+		compatible = "etek,et5924", "dioo,dio8016";
+		reg = <0x28>;
+		en-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
+
+		regulators {
+			ldo_dvdd_front: ldo1 {
+				regulator-name = "cam-dvdd-front";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1200000>;
+			};
+			ldo_dvdd_uw: ldo2 {
+				regulator-name = "cam-dvdd-uw";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1230000>;
+			};
+			ldo_avdd_front: ldo3 {
+				regulator-name = "cam-avdd-front";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+			ldo_avdd_uw: ldo4 {
+				regulator-name = "cam-avdd-uw";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
 			};
 		};
 	};
@@ -1289,4 +1344,146 @@
 			remote-endpoint = <&panel_in>;
 		};
 	};
+};
+
+/*
+ * Cameras:
+ * - Main 50MP S5KGN9 (C-PHY, 3 trios) on I2C8 @ 0x2d -> seninf_csi1
+ * - Front 16MP GC16B3 (D-PHY, 4 lanes) on I2C4 @ 0x10 -> seninf_csi0
+ */
+&i2c11 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	ldo_i2c11: regulator@28 {
+		compatible = "etek,et5924", "dioo,dio8016";
+		reg = <0x28>;
+		en-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
+
+		regulators {
+			ldo_dvdd_m: ldo1 {
+				regulator-name = "cam-dvdd-main";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1200000>;
+			};
+			ldo_dvdd_tele: ldo2 {
+				regulator-name = "cam-dvdd-tele";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1200000>;
+			};
+			ldo_avdd_m: ldo3 {
+				regulator-name = "cam-avdd-main";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+			ldo_afvdd_m_tele: ldo4 {
+				regulator-name = "cam-afvdd-main";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+		};
+	};
+};
+
+&i2c8 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <1000000>;
+	status = "okay";
+
+	camera@2d {
+		compatible = "samsung,s5kgn9";
+		reg = <0x2d>;
+		clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UVPLL192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam0_mclk_pins>;
+		reset-gpios = <&pio 25 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&ldo_avdd_m>;
+		dvdd-supply = <&ldo_dvdd_m>;
+		dovdd-supply = <&camera_common_dovdd>;
+		afvdd-supply = <&ldo_afvdd_m_tele>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			s5kgn9_out: endpoint {
+				remote-endpoint = <&seninf_csi1_in>;
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				link-frequencies = /bits/ 64 <1920000000>;
+			};
+		};
+	};
+};
+
+&i2c4 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <1000000>;
+	status = "okay";
+
+	camera@10 {
+		compatible = "galaxycore,gc16b3";
+		reg = <0x10>;
+		clocks = <&topckgen CLK_TOP_CAMTG5_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG5_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UVPLL192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam1_mclk_pins>;
+		reset-gpios = <&pio 24 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&ldo_avdd_front>;
+		dvdd-supply = <&ldo_dvdd_front>;
+		dovdd-supply = <&camera_common_dovdd>;
+		orientation = <0>;
+		rotation = <90>;
+
+		port {
+			gc16b3_out: endpoint {
+				remote-endpoint = <&seninf_csi0_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <350400000>;
+			};
+		};
+	};
+};
+
+&seninf {
+	status = "okay";
+
+	seninf_csi0: csi-port-0 {
+		compatible = "mediatek,mt6878-seninf";
+		csi-port = "0";
+		nvmem-cells = <&csi_efuse0>;
+		nvmem-cell-names = "csi-efuse";
+
+		port {
+			seninf_csi0_in: endpoint {
+				remote-endpoint = <&gc16b3_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
+
+	seninf_csi1: csi-port-1 {
+		compatible = "mediatek,mt6878-seninf";
+		csi-port = "1";
+		nvmem-cells = <&csi_efuse1>;
+		nvmem-cell-names = "csi-efuse";
+
+		port {
+			seninf_csi1_in: endpoint {
+				remote-endpoint = <&s5kgn9_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
+};
+
+&camsv4 {
+	mediatek,seninf = <&seninf_csi0>, <&seninf_csi1>;
+	status = "okay";
 };

@@ -722,9 +722,18 @@ static void csirx_mac_top_setting(struct seninf_ctx *ctx)
 
 	seninf_rmw(top, CSIRX_MAC_TOP_CTRL, CSIRX_MAC_TOP_HALF_PORT,
 		   ctx->port >= CSI_PORT_0A);
-	seninf_clr(top, CSIRX_MAC_TOP_PHY_CTRL, CSIRX_MAC_TOP_CPHY_SEL);
-	seninf_set(top, CSIRX_MAC_TOP_PHY_CTRL, CSIRX_MAC_TOP_DPHY_SEL);
-	seninf_clr(top, CSIRX_MAC_TOP_PHY_CTRL, CSIRX_MAC_TOP_CPHY_MODE);
+	if (ctx->is_cphy) {
+		seninf_clr(top, CSIRX_MAC_TOP_PHY_CTRL, CSIRX_MAC_TOP_DPHY_SEL);
+		seninf_set(top, CSIRX_MAC_TOP_PHY_CTRL, CSIRX_MAC_TOP_CPHY_SEL);
+		seninf_rmw(top, CSIRX_MAC_TOP_PHY_CTRL,
+			   CSIRX_MAC_TOP_CPHY_MODE,
+			   ctx->port >= CSI_PORT_0A ? 2 : 0);
+	} else {
+		seninf_clr(top, CSIRX_MAC_TOP_PHY_CTRL, CSIRX_MAC_TOP_CPHY_SEL);
+		seninf_set(top, CSIRX_MAC_TOP_PHY_CTRL, CSIRX_MAC_TOP_DPHY_SEL);
+		seninf_clr(top, CSIRX_MAC_TOP_PHY_CTRL,
+			   CSIRX_MAC_TOP_CPHY_MODE);
+	}
 }
 
 static void csirx_mac_csi_opt(void __iomem *mac)
@@ -760,7 +769,8 @@ static int csirx_mac_csi_setting(struct seninf_ctx *ctx)
 		csirx_mac_csi_fixed(mac);
 	}
 
-	seninf_clr(mac, CSIRX_MAC_CSI2_OPT, CSIRX_MAC_CSI2_CPHY_SEL);
+	seninf_rmw(mac, CSIRX_MAC_CSI2_OPT, CSIRX_MAC_CSI2_CPHY_SEL,
+		   ctx->is_cphy);
 
 	if (port_is_b(ctx->port)) {
 		/* the B half only has a single data lane */
@@ -792,8 +802,16 @@ static int csirx_mac_csi_setting(struct seninf_ctx *ctx)
 	seninf_set(mac, CSIRX_MAC_CSI2_RESYNC_MERGE_CTRL, BIT(8));
 	writel(BIT(31), mac + CSIRX_MAC_CSI2_IRQ_EN);
 	seninf_set(mac, CSIRX_MAC_CSI2_DBG_CTRL, BIT(17));
-	seninf_clr(mac, CSIRX_MAC_CSI2_CYCLE, GENMASK(7, 0));
-	seninf_clr(mac, CSIRX_MAC_CSI2_CYCLE, GENMASK(10, 8));
+	if (ctx->is_cphy) {
+		static const u8 map_hdr_len[] = { 0, 1, 2, 4, 5 };
+
+		seninf_rmw(mac, CSIRX_MAC_CSI2_CYCLE, GENMASK(7, 0), 2);
+		seninf_rmw(mac, CSIRX_MAC_CSI2_CYCLE, GENMASK(10, 8),
+			   lanes < ARRAY_SIZE(map_hdr_len) ? map_hdr_len[lanes] : 0);
+	} else {
+		seninf_clr(mac, CSIRX_MAC_CSI2_CYCLE, GENMASK(7, 0));
+		seninf_clr(mac, CSIRX_MAC_CSI2_CYCLE, GENMASK(10, 8));
+	}
 	seninf_clr(mac, CSIRX_MAC_CSI2_RESYNC_MERGE_CTRL, GENMASK(27, 16));
 	seninf_clr(mac, CSIRX_MAC_CSI2_RESYNC_MERGE_CTRL, GENMASK(31, 28));
 	seninf_clr(mac, CSIRX_MAC_CSI2_RESYNC_MERGE_CTRL, GENMASK(15, 12));
@@ -1055,15 +1073,175 @@ static int csirx_dphy_setting(struct seninf_ctx *ctx)
 	return 0;
 }
 
+static u64 cphy_symbol_rate(struct seninf_ctx *ctx)
+{
+	u64 rate = ctx->mipi_pixel_rate * 10 * 7;
+
+	if (!ctx->num_data_lanes)
+		return 0;
+
+	do_div(rate, ctx->num_data_lanes * 16);
+	return rate;
+}
+
+static void csirx_phy_a_cphy_rate(void __iomem *base, u64 rate)
+{
+	u32 cdr_dly;
+
+	writel(rate < 2500000000ULL ? 0x55 : 0x157, base + CDPHY_RX_ANA_5);
+	writel(0x322, base + CDPHY_RX_ANA_SETTING_0);
+	seninf_rmw(base, CDPHY_RX_ANA_3, GENMASK(25, 20), 0x20);
+
+	if (rate < 1500000000ULL) {
+		cdr_dly = 0x14;
+		seninf_rmw(base, CDPHY_RX_ANA_5, GENMASK(1, 0), 1);
+		seninf_clr(base, CDPHY_RX_ANA_5, BIT(4));
+		seninf_clr(base, CDPHY_RX_ANA_5, GENMASK(11, 8));
+		seninf_rmw(base, CDPHY_RX_ANA_5, GENMASK(3, 2), 2);
+		seninf_set(base, CDPHY_RX_ANA_14, BIT(8));
+	} else if (rate < 2500000000ULL) {
+		cdr_dly = 0x0c;
+		seninf_rmw(base, CDPHY_RX_ANA_5, GENMASK(1, 0), 1);
+		seninf_set(base, CDPHY_RX_ANA_5, BIT(4));
+		seninf_clr(base, CDPHY_RX_ANA_5, GENMASK(11, 8));
+		seninf_rmw(base, CDPHY_RX_ANA_5, GENMASK(3, 2), 2);
+		seninf_set(base, CDPHY_RX_ANA_14, BIT(8));
+	} else {
+		cdr_dly = 0x05;
+		seninf_set(base, CDPHY_RX_ANA_5, GENMASK(1, 0));
+		seninf_set(base, CDPHY_RX_ANA_5, BIT(4));
+		seninf_clr(base, CDPHY_RX_ANA_5, GENMASK(11, 8));
+		seninf_rmw(base, CDPHY_RX_ANA_5, GENMASK(3, 2), 1);
+		seninf_clr(base, CDPHY_RX_ANA_14, BIT(8));
+	}
+
+	seninf_rmw(base, CDPHY_RX_ANA_6, GENMASK(28, 24), cdr_dly);
+	seninf_rmw(base, CDPHY_RX_ANA_7, GENMASK(28, 24), cdr_dly);
+}
+
+static void csirx_phy_a_cphy_en(void __iomem *base, u64 rate)
+{
+	seninf_set(base, CDPHY_RX_ANA_0, RG_CSI_CPHY_EN);
+	seninf_set(base, CDPHY_RX_ANA_0, RG_CSI_DPHY_L0_CKSEL);
+	seninf_set(base, CDPHY_RX_ANA_0, RG_CSI_DPHY_L1_CKSEL);
+	csirx_phy_a_cphy_rate(base, rate);
+}
+
+static void csirx_cphy_afifo_setting(void __iomem *base, u32 dummy_num,
+				     bool deskew_en)
+{
+	seninf_rmw(base, CDPHY_RX_ANA_SETTING_1, GENMASK(7, 4), 0xc);
+	seninf_set(base, CDPHY_RX_ANA_SETTING_1, BIT(2));
+	seninf_rmw(base, CDPHY_RX_ANA_SETTING_1, GENMASK(23, 20), dummy_num);
+	seninf_rmw(base, CDPHY_RX_ANA_SETTING_1, GENMASK(29, 24), 1);
+	seninf_clr(base, CDPHY_RX_ANA_SETTING_1, GENMASK(19, 16));
+	seninf_rmw(base, CDPHY_RX_ANA_SETTING_1, BIT(30), deskew_en);
+}
+
+static int csirx_cphy_setting(struct seninf_ctx *ctx)
+{
+	void __iomem *a = ctx->reg_ana_csi_rx[ctx->port_a];
+	void __iomem *b = ctx->reg_ana_csi_rx[ctx->port_b];
+	void __iomem *dphy = ctx->reg_ana_dphy_top[ctx->port];
+	void __iomem *cphy = ctx->reg_ana_cphy_top[ctx->port];
+	u32 lanes = ctx->num_data_lanes;
+	u64 rate = cphy_symbol_rate(ctx);
+	u32 dummy_num = (ctx->is_4d1c && lanes > 1) ? 4 : 6;
+
+	if (rate >= 4500000000ULL) {
+		dev_err(ctx->dev, "C-PHY symbol rate %llu sps not supported\n",
+			rate);
+		return -EINVAL;
+	}
+
+	if (ctx->is_4d1c) {
+		csirx_phy_a_cphy_en(a, rate);
+		csirx_phy_a_cphy_en(b, rate);
+		seninf_rmw(a, CDPHY_RX_ANA_SETTING_0, GENMASK(7, 4), 2);
+		csirx_phy_a_power(a, true);
+		csirx_phy_a_power(b, true);
+
+		csirx_cphy_afifo_setting(a, dummy_num, true);
+		seninf_clr(a, CDPHY_RX_ANA_SETTING_1, BIT(3));
+		csirx_cphy_afifo_setting(b, dummy_num, false);
+
+		switch (lanes) {
+		case 3:
+			seninf_set(a, CDPHY_RX_ANA_64, BIT(0));
+			seninf_set(a, CDPHY_RX_ANA_64, BIT(16));
+			seninf_set(b, CDPHY_RX_ANA_64, BIT(0));
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO0_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO1_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO2_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR0_LPRX_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR1_LPRX_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR2_LPRX_EN);
+			seninf_clr(cphy, CPHY_RX_CTRL, CPHY_RX_TR3_LPRX_EN);
+			break;
+		case 2:
+			seninf_set(a, CDPHY_RX_ANA_64, BIT(0));
+			seninf_set(a, CDPHY_RX_ANA_64, BIT(16));
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO0_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO1_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR0_LPRX_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR1_LPRX_EN);
+			break;
+		case 1:
+			seninf_set(a, CDPHY_RX_ANA_SETTING_1, BIT(3));
+			seninf_set(a, CDPHY_RX_ANA_64, BIT(0));
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO0_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR0_LPRX_EN);
+			break;
+		default:
+			dev_err(ctx->dev, "C-PHY port %u invalid lanes %u\n",
+				ctx->port, lanes);
+			return -EINVAL;
+		}
+	} else {
+		csirx_phy_a_cphy_en(ctx->reg_ana_csi_rx[ctx->port], rate);
+		csirx_phy_a_power(ctx->reg_ana_csi_rx[ctx->port], true);
+		csirx_cphy_afifo_setting(a, dummy_num, true);
+		seninf_set(a, CDPHY_RX_ANA_SETTING_1, BIT(3));
+		if (port_is_a(ctx->port)) {
+			seninf_set(a, CDPHY_RX_ANA_64, BIT(0));
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO0_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR0_LPRX_EN);
+			if (lanes == 2) {
+				seninf_set(a, CDPHY_RX_ANA_64, BIT(16));
+				seninf_set(cphy, CPHY_VALID_PIPE_EN,
+					   CPHY_TRIO1_VALID_PIPE_EN);
+				seninf_set(cphy, CPHY_RX_CTRL,
+					   CPHY_RX_TR1_LPRX_EN);
+			}
+		} else {
+			csirx_cphy_afifo_setting(b, dummy_num, true);
+			seninf_set(b, CDPHY_RX_ANA_64, BIT(0));
+			seninf_set(cphy, CPHY_VALID_PIPE_EN,
+				   CPHY_TRIO2_VALID_PIPE_EN);
+			seninf_set(cphy, CPHY_RX_CTRL, CPHY_RX_TR2_LPRX_EN);
+		}
+	}
+
+	writel(0xf1, dphy + DPHY_RX_SPARE0);
+	writel(0xf, cphy + CPHY_RX_IRQ_EN);
+	writel(0xff0000, cphy + CPHY_RX_IRQ_CLR);
+
+	dev_info(ctx->dev, "C-PHY configured: port=%u lanes=%u rate=%llu sps\n",
+		 ctx->port, lanes, rate);
+	return 0;
+}
+
 int mtk_cam_seninf_set_csi_mipi(struct seninf_ctx *ctx)
 {
 	void __iomem *seninf;
 	int ret;
-
-	if (ctx->is_cphy) {
-		dev_err(ctx->dev, "C-PHY is not supported\n");
-		return -EOPNOTSUPP;
-	}
 
 	csirx_phy_a_init(ctx->reg_ana_csi_rx[ctx->port]);
 	if (ctx->is_4d1c)
@@ -1082,6 +1260,9 @@ int mtk_cam_seninf_set_csi_mipi(struct seninf_ctx *ctx)
 	seninf_top_ctrl2(ctx, true);
 	seninf_set(seninf, SENINF_CSI2_CTRL, SENINF_CSI2_EN);
 	seninf_set(seninf, SENINF_CTRL, SENINF_EN);
+
+	if (ctx->is_cphy)
+		return csirx_cphy_setting(ctx);
 
 	return csirx_dphy_setting(ctx);
 }

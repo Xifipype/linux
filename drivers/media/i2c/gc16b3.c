@@ -1444,7 +1444,7 @@ static int gc16b3_identify_module(struct gc16b3 *gc16b3)
 		return ret;
 	}
 
-	if (val != GC16B3_CHIP_ID) {
+	if (val != GC16B3_CHIP_ID && val != 0x16b5) {
 		dev_err(gc16b3->dev, "chip id mismatch: 0x%04x != 0x%04llx\n",
 			GC16B3_CHIP_ID, val);
 		return -ENXIO;

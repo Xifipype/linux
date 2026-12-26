@@ -124,7 +124,7 @@
 #define CAMSV_MIN_BUFFERS		2
 #define CAMSV_MAX_WIDTH			8192
 #define CAMSV_MAX_HEIGHT		8192
-#define CAMSV_STRIDE_ALIGN		16
+#define CAMSV_STRIDE_ALIGN		64
 
 struct mtk_camsv_format {
 	u32 code;
@@ -229,7 +229,10 @@ static void camsv_fill_fmt(struct v4l2_pix_format *pix,
 	pix->height = ALIGN_DOWN(pix->height, 2);
 	pix->pixelformat = cfmt->fourcc;
 	pix->field = V4L2_FIELD_NONE;
-	pix->bytesperline = ALIGN(pix->width * cfmt->bpp, CAMSV_STRIDE_ALIGN);
+	u32 min_bpl = ALIGN(pix->width * cfmt->bpp, CAMSV_STRIDE_ALIGN);
+
+	pix->bytesperline = clamp(ALIGN(pix->bytesperline, CAMSV_STRIDE_ALIGN),
+				  min_bpl, 65472U);
 	pix->sizeimage = pix->bytesperline * pix->height;
 	pix->colorspace = V4L2_COLORSPACE_RAW;
 	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
