@@ -6,7 +6,9 @@
  * the pixel stream of one seninf cam mux and writes it unprocessed to
  * memory. The vendor driver programs it through its SCQ command queue with
  * register lists composed in userspace; this driver writes the same
- * registers directly and uses a single tag.
+ * registers directly. It uses one tag for the image and, with sensors that
+ * send phase detection lines on another virtual channel, a second one that
+ * writes them behind the image.
  *
  * Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
  */
@@ -122,6 +124,9 @@
 #define CAMSV_FMT_RAW12			2
 
 #define CAMSV_TAG_IDX			0
+#define CAMSV_TAG_PD			1
+/* give up the phase detection lines if this many frames came without them */
+#define CAMSV_PD_MAX_MISSING		8
 #define CAMSV_MIN_BUFFERS		2
 #define CAMSV_MAX_WIDTH			8192
 #define CAMSV_MAX_HEIGHT		8192
@@ -132,6 +137,10 @@
  * real time clients like this one get 86 % of the DRAM bandwidth.
  */
 #define CAMSV_PEAK_KBPS(bpp)		((bpp) * 1000000 / 86 * 100)
+
+static bool pdaf = true;
+module_param(pdaf, bool, 0644);
+MODULE_PARM_DESC(pdaf, "Capture the phase detection lines of the sensor");
 
 struct mtk_camsv_format {
 	u32 code;
@@ -187,6 +196,9 @@ struct mtk_camsv {
 	struct mutex lock;		/* serializes the video node */
 	struct v4l2_pix_format fmt;
 	const struct mtk_camsv_format *cfmt;
+	/* phase detection lines behind the image, 0 without */
+	u32 pd_width;
+	u32 pd_height;
 
 	spinlock_t buf_lock;		/* protects the buffer state below */
 	struct list_head queued;	/* waiting to be handed to the hardware */
@@ -194,6 +206,9 @@ struct mtk_camsv {
 	struct mtk_camsv_buffer *active;  /* being written by the hardware */
 	u32 sequence;
 	bool streaming;
+	u32 groups;		/* that have to be done for a frame */
+	u32 done;		/* groups of the active buffer */
+	unsigned int pd_missing; /* frames in a row without group 1 */
 };
 
 static inline struct mtk_camsv_buffer *to_camsv_buf(struct vb2_v4l2_buffer *v)
@@ -226,6 +241,11 @@ static const struct mtk_camsv_format *camsv_find_code(u32 code)
 			return &camsv_formats[i];
 
 	return NULL;
+}
+
+static u32 camsv_pd_stride(u32 width)
+{
+	return ALIGN(width * 2, CAMSV_STRIDE_ALIGN);
 }
 
 static void camsv_fill_fmt(struct v4l2_pix_format *pix,
@@ -326,21 +346,58 @@ static void camsv_dma_config(struct mtk_camsv *sv)
 static void camsv_set_addr(struct mtk_camsv *sv, struct mtk_camsv_buffer *buf)
 {
 	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(&buf->vbb.vb2_buf, 0);
-	const unsigned int t = CAMSV_TAG_IDX;
+	unsigned int t;
 
-	writel(lower_32_bits(addr),
-	       sv->base_dma + CAMSV_TAG(CAMSVDMA_BASE_ADDR, t));
-	writel(upper_32_bits(addr) & 0xf,
-	       sv->base_dma + CAMSV_TAG(CAMSVDMA_BASE_ADDR_MSB, t));
-	writel(sv->sequence, sv->base + CAMSV_TAG(CAMSV_FH_SPARE, t));
-	writel(FBC0_FBC_EN | FBC0_RCNT_INC, sv->base + CAMSV_TAG(CAMSV_FBC0, t));
+	for (t = CAMSV_TAG_IDX; t <= CAMSV_TAG_PD; t++) {
+		if (!(sv->groups & BIT(t)))
+			continue;
+		/* imported buffers may have room for the image only */
+		if (t == CAMSV_TAG_PD &&
+		    vb2_plane_size(&buf->vbb.vb2_buf, 0) < sv->fmt.sizeimage)
+			break;
+
+		writel(lower_32_bits(addr),
+		       sv->base_dma + CAMSV_TAG(CAMSVDMA_BASE_ADDR, t));
+		writel(upper_32_bits(addr) & 0xf,
+		       sv->base_dma + CAMSV_TAG(CAMSVDMA_BASE_ADDR_MSB, t));
+		writel(sv->sequence, sv->base + CAMSV_TAG(CAMSV_FH_SPARE, t));
+		writel(FBC0_FBC_EN | FBC0_RCNT_INC,
+		       sv->base + CAMSV_TAG(CAMSV_FBC0, t));
+
+		addr += sv->fmt.bytesperline * sv->fmt.height;
+	}
+}
+
+/* grab window, format, frame buffer control and image DMA of a tag */
+static void camsv_tag_config(struct mtk_camsv *sv, unsigned int t, u32 w, u32 h,
+			     u32 stride)
+{
+	u32 fmt = FIELD_PREP(FORMAT_FMT, sv->cfmt->hw_fmt);
+
+	if (sv->cfmt->unpack)
+		fmt |= FORMAT_UNPACK;
+
+	writel((w << 16), sv->base + CAMSV_TAG(CAMSV_GRAB_PXL, t));
+	writel((h << 16), sv->base + CAMSV_TAG(CAMSV_GRAB_LIN, t));
+	writel(fmt, sv->base + CAMSV_TAG(CAMSV_FORMAT, t));
+	writel(1, sv->base + CAMSV_TAG(CAMSV_CONFIG, t));
+	writel(FBC0_FBC_EN, sv->base + CAMSV_TAG(CAMSV_FBC0, t));
+
+	writel(FIELD_PREP(WDMA_STRIDE, stride) |
+	       FIELD_PREP(WDMA_MAX_BURST, 0x10),
+	       sv->base_dma + CAMSV_TAG(CAMSVDMA_WDMA_BASIC, t));
+	writel(0x10, sv->base_dma + CAMSV_TAG(CAMSVDMA_LEN_BASIC, t));
+	writel(0, sv->base_dma + CAMSV_TAG(CAMSVDMA_FH_EN, t));
+
+	dev_dbg(sv->dev, "tag %u: %ux%u fmt 0x%x stride %u\n", t, w, h, fmt,
+		stride);
 }
 
 static int camsv_hw_start(struct mtk_camsv *sv)
 {
-	const unsigned int t = CAMSV_TAG_IDX;
-	const struct mtk_camsv_format *cfmt = sv->cfmt;
-	u32 w = sv->fmt.width, h = sv->fmt.height, fmt;
+	const u32 tags = sv->pd_width ? BIT(CAMSV_TAG_IDX) | BIT(CAMSV_TAG_PD)
+				      : BIT(CAMSV_TAG_IDX);
+	u32 err = BIT(0) | (0x700 << (CAMSV_TAG_IDX * 3));
 	int ret;
 
 	ret = camsv_reset(sv);
@@ -359,40 +416,35 @@ static int camsv_hw_start(struct mtk_camsv *sv)
 	writel(0, sv->base + CAMSV_DCIF_SET);
 	writel(0, sv->base + CAMSV_DCIF_SEL);
 
-	/* one group with one tag */
-	writel(BIT(t), sv->base + CAMSV_GROUP_TAG(0));
-	writel(0, sv->base + CAMSV_GROUP_TAG(1));
+	/*
+	 * A group for each tag: the image is captured even if the phase
+	 * detection lines don't arrive.
+	 */
+	sv->groups = tags;
+	writel(BIT(CAMSV_TAG_IDX), sv->base + CAMSV_GROUP_TAG(0));
+	writel(tags & BIT(CAMSV_TAG_PD), sv->base + CAMSV_GROUP_TAG(1));
 	writel(0, sv->base + CAMSV_GROUP_TAG(2));
 	writel(0, sv->base + CAMSV_GROUP_TAG(3));
-	writel(BIT(t), sv->base + CAMSV_FIRST_TAG);
-	writel(BIT(t), sv->base + CAMSV_LAST_TAG);
+	writel(tags, sv->base + CAMSV_FIRST_TAG);
+	writel(tags, sv->base + CAMSV_LAST_TAG);
 
-	/* tag: grab window, format, frame buffer control */
-	writel((w << 16), sv->base + CAMSV_TAG(CAMSV_GRAB_PXL, t));
-	writel((h << 16), sv->base + CAMSV_TAG(CAMSV_GRAB_LIN, t));
-	fmt = FIELD_PREP(FORMAT_FMT, cfmt->hw_fmt);
-	if (cfmt->unpack)
-		fmt |= FORMAT_UNPACK;
-	writel(fmt, sv->base + CAMSV_TAG(CAMSV_FORMAT, t));
-	writel(1, sv->base + CAMSV_TAG(CAMSV_CONFIG, t));
-	writel(FBC0_FBC_EN, sv->base + CAMSV_TAG(CAMSV_FBC0, t));
+	camsv_tag_config(sv, CAMSV_TAG_IDX, sv->fmt.width, sv->fmt.height,
+			 sv->fmt.bytesperline);
+	if (sv->pd_width) {
+		camsv_tag_config(sv, CAMSV_TAG_PD, sv->pd_width, sv->pd_height,
+				 camsv_pd_stride(sv->pd_width));
+		err |= 0x700 << (CAMSV_TAG_PD * 3);
+	}
 
-	/* tag: image DMA */
-	writel(FIELD_PREP(WDMA_STRIDE, sv->fmt.bytesperline) |
-	       FIELD_PREP(WDMA_MAX_BURST, 0x10),
-	       sv->base_dma + CAMSV_TAG(CAMSVDMA_WDMA_BASIC, t));
-	writel(0x10, sv->base_dma + CAMSV_TAG(CAMSVDMA_LEN_BASIC, t));
-	writel(0, sv->base_dma + CAMSV_TAG(CAMSVDMA_FH_EN, t));
-
-	writel(BIT(t), sv->base + CAMSV_DMA_EN_IMG);
-	writel(BIT(t), sv->base + CAMSV_DMA_EN_LEN);
-	writel(BIT(t) | BIT(t) << 8, sv->base_dma + CAMSVDMA_TAG_EN);
+	writel(tags, sv->base + CAMSV_DMA_EN_IMG);
+	writel(tags, sv->base + CAMSV_DMA_EN_LEN);
+	writel(tags | tags << 8, sv->base_dma + CAMSVDMA_TAG_EN);
 
 	/* interrupts */
 	writel(DONE_ST_GROUP(0) | DONE_ST_GROUP(1) | DONE_ST_GROUP(2) |
 	       DONE_ST_GROUP(3), sv->base + CAMSV_DONE_STATUS_EN);
-	writel(BIT(0) | (0x700 << (t * 3)), sv->base + CAMSV_ERR_STATUS_EN);
-	writel(SOF_ST_TAG(t), sv->base + CAMSV_SOF_STATUS_EN);
+	writel(err, sv->base + CAMSV_ERR_STATUS_EN);
+	writel(SOF_ST_TAG(CAMSV_TAG_IDX), sv->base + CAMSV_SOF_STATUS_EN);
 	writel(0x11111111, sv->base + CAMSV_TAG_CHANNEL_EN);
 
 	/* the first buffer, loaded at the first start of frame */
@@ -404,6 +456,8 @@ static int camsv_hw_start(struct mtk_camsv *sv)
 		camsv_set_addr(sv, sv->pending);
 	}
 	sv->streaming = true;
+	sv->done = 0;
+	sv->pd_missing = 0;
 	spin_unlock_irq(&sv->buf_lock);
 
 	camsv_toggle_db(sv);
@@ -411,9 +465,6 @@ static int camsv_hw_start(struct mtk_camsv *sv)
 	camsv_rmw(sv->base + CAMSV_SEN_MODE, SEN_MODE_CMOS_EN, SEN_MODE_CMOS_EN);
 	camsv_rmw(sv->base + CAMSV_VF_CON, VF_CON_VFDATA_EN, VF_CON_VFDATA_EN);
 	camsv_toggle_tg_db(sv);
-
-	dev_dbg(sv->dev, "started %ux%u fmt 0x%x stride %u\n", w, h, fmt,
-		sv->fmt.bytesperline);
 
 	return 0;
 }
@@ -435,11 +486,26 @@ static void camsv_hw_stop(struct mtk_camsv *sv)
 	camsv_reset(sv);
 
 	writel(0, sv->base + CAMSV_TAG(CAMSV_FBC0, CAMSV_TAG_IDX));
+	writel(0, sv->base + CAMSV_TAG(CAMSV_FBC0, CAMSV_TAG_PD));
 	writel(0, sv->base + CAMSV_DMA_EN_IMG);
 	writel(0, sv->base + CAMSV_DCIF_SET);
 	writel(0, sv->base + CAMSV_DCIF_SEL);
 	camsv_toggle_db(sv);
 	camsv_rmw(sv->base + CAMSV_SEN_MODE, SEN_MODE_TG_MODE_OFF, 0);
+}
+
+/* hand the active buffer to userspace, called with the buf_lock */
+static void camsv_buf_done(struct mtk_camsv *sv)
+{
+	struct mtk_camsv_buffer *buf = sv->active;
+	u32 size = sv->fmt.bytesperline * sv->fmt.height;
+
+	if (sv->done & BIT(CAMSV_TAG_PD))
+		size += camsv_pd_stride(sv->pd_width) * sv->pd_height;
+
+	sv->active = NULL;
+	vb2_set_plane_payload(&buf->vbb.vb2_buf, 0, size);
+	vb2_buffer_done(&buf->vbb.vb2_buf, VB2_BUF_STATE_DONE);
 }
 
 static irqreturn_t camsv_irq_sof(int irq, void *data)
@@ -455,6 +521,18 @@ static irqreturn_t camsv_irq_sof(int irq, void *data)
 	spin_lock(&sv->buf_lock);
 	if (!sv->streaming)
 		goto out;
+
+	/* the phase detection lines are not worth waiting any longer */
+	if (sv->active && sv->done & BIT(CAMSV_TAG_IDX)) {
+		camsv_buf_done(sv);
+		if (++sv->pd_missing == CAMSV_PD_MAX_MISSING) {
+			dev_warn(sv->dev, "no phase detection lines\n");
+			sv->groups = BIT(CAMSV_TAG_IDX);
+			writel(sv->groups, sv->base + CAMSV_DMA_EN_IMG);
+			writel(sv->groups, sv->base + CAMSV_DMA_EN_LEN);
+		}
+	}
+	sv->done = 0;
 
 	/* the shadowed address has just been loaded */
 	if (sv->pending) {
@@ -486,19 +564,26 @@ static irqreturn_t camsv_irq_done(int irq, void *data)
 	u32 status;
 
 	status = readl(sv->base + CAMSV_DONE_STATUS);
-	if (!(status & DONE_ST_GROUP(0)))
+	if (!(status & (DONE_ST_GROUP(0) | DONE_ST_GROUP(1))))
 		return status ? IRQ_HANDLED : IRQ_NONE;
 
 	spin_lock(&sv->buf_lock);
 	buf = sv->active;
-	sv->active = NULL;
-	if (buf) {
-		buf->vbb.vb2_buf.timestamp = ktime_get_ns();
-		buf->vbb.sequence = sv->sequence;
-		buf->vbb.field = V4L2_FIELD_NONE;
-		vb2_buffer_done(&buf->vbb.vb2_buf, VB2_BUF_STATE_DONE);
+	if (status & DONE_ST_GROUP(0)) {
+		sv->done |= BIT(CAMSV_TAG_IDX);
+		if (buf) {
+			buf->vbb.vb2_buf.timestamp = ktime_get_ns();
+			buf->vbb.sequence = sv->sequence;
+			buf->vbb.field = V4L2_FIELD_NONE;
+		}
+		sv->sequence++;
 	}
-	sv->sequence++;
+	if (status & DONE_ST_GROUP(1)) {
+		sv->done |= BIT(CAMSV_TAG_PD);
+		sv->pd_missing = 0;
+	}
+	if (buf && (sv->done & sv->groups) == sv->groups)
+		camsv_buf_done(sv);
 	spin_unlock(&sv->buf_lock);
 
 	return IRQ_HANDLED;
@@ -545,10 +630,9 @@ static int camsv_buf_prepare(struct vb2_buffer *vb)
 {
 	struct mtk_camsv *sv = vb2_get_drv_priv(vb->vb2_queue);
 
-	if (vb2_plane_size(vb, 0) < sv->fmt.sizeimage)
+	/* the phase detection lines behind the image are optional */
+	if (vb2_plane_size(vb, 0) < sv->fmt.bytesperline * sv->fmt.height)
 		return -EINVAL;
-
-	vb2_set_plane_payload(vb, 0, sv->fmt.sizeimage);
 
 	return 0;
 }
@@ -583,6 +667,30 @@ static void camsv_return_all(struct mtk_camsv *sv, enum vb2_buffer_state state)
 	spin_unlock_irqrestore(&sv->buf_lock, flags);
 }
 
+/*
+ * Get the size of the phase detection lines that the sensor sends with this
+ * image format, if any. Return the size of a buffer with them.
+ */
+static u32 camsv_get_pd(struct v4l2_subdev *seninf,
+			const struct v4l2_pix_format *pix,
+			u32 *width, u32 *height)
+{
+	struct v4l2_subdev_format sfmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.pad = PAD_SRC_RAW0,
+	};
+
+	if (!pdaf || v4l2_subdev_call(seninf, pad, get_fmt, NULL, &sfmt) ||
+	    sfmt.format.width != pix->width ||
+	    sfmt.format.height != pix->height)
+		*width = *height = 0;
+	else
+		mtk_cam_seninf_get_pd(seninf, width, height);
+
+	return pix->bytesperline * pix->height +
+	       camsv_pd_stride(*width) * *height;
+}
+
 /* the seninf source and the video node must agree on the format */
 static int camsv_check_format(struct mtk_camsv *sv)
 {
@@ -610,6 +718,13 @@ static int camsv_check_format(struct mtk_camsv *sv)
 	}
 
 	sv->cfmt = cfmt;
+
+	/* only the image if the buffers have no room behind it */
+	if (sv->fmt.sizeimage < camsv_get_pd(sv->seninf, &sv->fmt,
+					     &sv->pd_width, &sv->pd_height)) {
+		sv->pd_width = 0;
+		sv->pd_height = 0;
+	}
 
 	return 0;
 }
@@ -650,6 +765,9 @@ static int camsv_start_streaming(struct vb2_queue *vq, unsigned int count)
 	ret = mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_RAW0, sv->cammux_id);
 	if (ret)
 		goto err_hw;
+	if (sv->pd_width)
+		mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_PDAF0,
+					 sv->cammux_id);
 
 	ret = v4l2_subdev_call(sv->seninf, video, s_stream, 1);
 	if (ret)
@@ -658,6 +776,7 @@ static int camsv_start_streaming(struct vb2_queue *vq, unsigned int count)
 	return 0;
 
 err_camtg:
+	mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_PDAF0, 0xff);
 	mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_RAW0, 0xff);
 err_hw:
 	spin_lock_irq(&sv->buf_lock);
@@ -679,6 +798,7 @@ static void camsv_stop_streaming(struct vb2_queue *vq)
 	struct mtk_camsv *sv = vb2_get_drv_priv(vq);
 
 	v4l2_subdev_call(sv->seninf, video, s_stream, 0);
+	mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_PDAF0, 0xff);
 	mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_RAW0, 0xff);
 
 	spin_lock_irq(&sv->buf_lock);
@@ -741,12 +861,22 @@ static int camsv_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 static int camsv_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
+	struct mtk_camsv *sv = video_drvdata(file);
 	const struct mtk_camsv_format *cfmt;
+	struct media_pad *remote;
+	u32 width, height;
 
 	cfmt = camsv_find_fourcc(f->fmt.pix.pixelformat);
 	if (!cfmt)
 		cfmt = &camsv_formats[0];
 	camsv_fill_fmt(&f->fmt.pix, cfmt);
+
+	/* the phase detection lines are written behind the image */
+	remote = media_pad_remote_pad_unique(&sv->pad);
+	if (!IS_ERR(remote))
+		f->fmt.pix.sizeimage =
+			camsv_get_pd(media_entity_to_v4l2_subdev(remote->entity),
+				     &f->fmt.pix, &width, &height);
 
 	return 0;
 }
