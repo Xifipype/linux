@@ -195,7 +195,7 @@ static const struct of_device_id mtk_disp_ccorr_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt8192-disp-ccorr",
 	  .data = &mt8192_ccorr_driver_data},
 	{ .compatible = "mediatek,mt6878-disp-ccorr",
-	  .data = &mt8192_ccorr_driver_data},
+	  .data = &mt8183_ccorr_driver_data},
 	{},
 };
 MODULE_DEVICE_TABLE(of, mtk_disp_ccorr_driver_dt_match);
