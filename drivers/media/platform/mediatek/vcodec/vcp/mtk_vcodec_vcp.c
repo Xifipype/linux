@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -395,6 +396,36 @@ static void vcodec_inst_forget(struct vcodec_inst *inst)
 		mtk_vcp_stop(vdev->vcp);
 }
 
+/* The clock that the instance needs. The voltage goes with it. */
+void vcodec_inst_set_load(struct vcodec_inst *inst, unsigned long hz)
+{
+	struct vcodec_dev *vdev = inst->vdev;
+	struct dev_pm_opp *opp;
+	unsigned long freq;
+	int ret;
+
+	if (!vdev->scale)
+		return;
+
+	guard(mutex)(&vdev->insts_lock);
+
+	vdev->load += hz - inst->load;
+	inst->load = hz;
+	freq = vdev->load;
+	opp = dev_pm_opp_find_freq_ceil(vdev->dev, &freq);
+	if (IS_ERR(opp)) {
+		freq = ULONG_MAX;
+		opp = dev_pm_opp_find_freq_floor(vdev->dev, &freq);
+	}
+	if (IS_ERR(opp))
+		return;
+
+	ret = dev_pm_opp_set_opp(vdev->dev, opp);
+	dev_pm_opp_put(opp);
+	if (ret)
+		dev_warn(vdev->dev, "no %lu Hz: %d\n", freq, ret);
+}
+
 /* Create an instance in the firmware, start that if necessary */
 int vcodec_inst_start(struct vcodec_inst *inst)
 {
@@ -446,6 +477,7 @@ void vcodec_inst_stop(struct vcodec_inst *inst)
 		       VCODEC_TIMEOUT_MS) == -EINVAL)
 		mtk_vcp_crash(vdev->vcp);
 
+	vcodec_inst_set_load(inst, 0);
 	vcodec_inst_forget(inst);
 	list_for_each_entry_safe(buf, tmp, &inst->mems, list)
 		vcodec_buf_free(buf);
@@ -566,6 +598,10 @@ static int vcodec_probe(struct platform_device *pdev)
 		.rx = vcodec_rx,
 		.crash = vcodec_crash,
 	};
+	struct dev_pm_opp_config opp_config = {
+		.clk_names = (const char * const []){ "sel", NULL },
+		.regulator_names = (const char * const []){ "dvfsrc-vcore", NULL },
+	};
 	struct vcodec_dev *vdev;
 	struct video_device *vfd;
 	int i, ret;
@@ -592,6 +628,17 @@ static int vcodec_probe(struct platform_device *pdev)
 	vdev->clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(vdev->clk))
 		return dev_err_probe(dev, PTR_ERR(vdev->clk), "no clock\n");
+
+	/* Without a vote for the voltage the clock has to stay where it is */
+	if (device_property_present(dev, "dvfsrc-vcore-supply")) {
+		ret = devm_pm_opp_set_config(dev, &opp_config);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "no voltage\n");
+		ret = devm_pm_opp_of_add_table(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "no operating points\n");
+		vdev->scale = true;
+	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(34));
 	if (ret)

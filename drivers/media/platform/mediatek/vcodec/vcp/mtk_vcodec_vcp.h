@@ -63,6 +63,8 @@ struct vcodec_dev {
 	struct xarray insts;		/* that the firmware knows */
 	struct mutex insts_lock;	/* against messages about them */
 	unsigned int num_powered;	/* requests of the firmware */
+	unsigned long load;		/* of all instances, in Hz */
+	bool scale;			/* the clock follows the load */
 
 	struct {
 		struct mutex lock;	/* one command at a time */
@@ -88,6 +90,7 @@ struct vcodec_inst {
 	u64 fw_inst;
 	void *vsi;
 	struct list_head mems;
+	unsigned long load;
 	bool dead;			/* the firmware forgot about it */
 };
 
@@ -102,6 +105,7 @@ int vcodec_inst_open(struct vcodec_inst *inst, struct file *file,
 void vcodec_inst_close(struct vcodec_inst *inst, struct file *file);
 int vcodec_inst_start(struct vcodec_inst *inst);
 void vcodec_inst_stop(struct vcodec_inst *inst);
+void vcodec_inst_set_load(struct vcodec_inst *inst, unsigned long hz);
 int vcodec_cmd(struct vcodec_inst *inst, struct vcodec_cmd *cmd, size_t len,
 	       u32 msg_id, unsigned int timeout_ms);
 

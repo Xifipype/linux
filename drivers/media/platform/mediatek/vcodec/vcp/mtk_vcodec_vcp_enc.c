@@ -127,6 +127,28 @@ static u32 venc_rate(struct venc_inst *inst)
 				       inst->interval.numerator), 1, VENC_MAX_RATE);
 }
 
+/*
+ * The clock that the encoder needs for the frames. The firmware takes faster
+ * modes when there are more macroblocks per second.
+ */
+static unsigned long venc_load(struct venc_inst *inst)
+{
+	unsigned long mbs = inst->crop.width * inst->crop.height / 256 *
+			    venc_rate(inst);
+	unsigned int cycles;
+
+	if (mbs <= 108000)
+		cycles = 1148;
+	else if (mbs <= 261120)
+		cycles = 860;
+	else if (mbs <= 522240)
+		cycles = 780;
+	else
+		cycles = 430;
+
+	return mbs * cycles;
+}
+
 static void venc_done(struct venc_inst *inst, struct vb2_v4l2_buffer *vbuf,
 		      enum vb2_buffer_state state)
 {
@@ -290,6 +312,7 @@ static int venc_open_stream(struct venc_inst *inst)
 		return ret;
 
 	inst->changed = 0;
+	vcodec_inst_set_load(&inst->base, venc_load(inst));
 	venc_fill_config(inst);
 	ret = venc_set_param(inst, VENC_PARAM_ALL, 0, 0);
 	if (ret)
@@ -368,8 +391,10 @@ static int venc_update(struct venc_inst *inst)
 	if (test_and_clear_bit(VENC_NEW_BITRATE, &inst->changed))
 		ret = venc_set_param(inst, VENC_PARAM_BITRATE, 1,
 				     v4l2_ctrl_g_ctrl(inst->bitrate));
-	if (ret != -EIO && test_and_clear_bit(VENC_NEW_FRAMERATE, &inst->changed))
+	if (ret != -EIO && test_and_clear_bit(VENC_NEW_FRAMERATE, &inst->changed)) {
+		vcodec_inst_set_load(&inst->base, venc_load(inst));
 		ret = venc_set_param(inst, VENC_PARAM_FRAMERATE, 1, venc_rate(inst));
+	}
 	if (ret != -EIO && test_and_clear_bit(VENC_NEW_KEY_FRAME, &inst->changed))
 		ret = venc_set_param(inst, VENC_PARAM_FORCE_INTRA, 0, 0);
 	return ret == -EIO ? ret : 0;
