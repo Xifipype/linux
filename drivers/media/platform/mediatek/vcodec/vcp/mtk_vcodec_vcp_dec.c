@@ -37,6 +37,10 @@
 #define VDEC_RATE_MS			500
 #define VDEC_RATE_PAUSE			4
 
+static bool ten_bit;
+module_param(ten_bit, bool, 0444);
+MODULE_PARM_DESC(ten_bit, "Announce the 10 bit profiles, for user space that knows MT2110T/R");
+
 struct vdec_buf {
 	struct v4l2_m2m_buffer m2m;
 	bool queued;	/* stream: not decoded yet, frame: not shown yet */
@@ -1257,10 +1261,10 @@ static int vdec_init_ctrls(struct vdec_inst *inst)
 	inst->min_bufs = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_MIN_BUFFERS_FOR_CAPTURE,
 					   1, VDEC_MAX_FRAME_BUFS, 1, 1);
 	/*
-	 * For user space to know what works. 10 bit does, too, but GStreamer
-	 * (1.28) takes a decoder for every profile it lists and then fails
-	 * because it lacks the MT2110 formats here. Without the profiles it
-	 * decodes these streams in software.
+	 * For user space to know what works. GStreamer takes a decoder for
+	 * every profile it lists and then fails if its V4L2 plugin does not
+	 * know the MT2110 formats, as in 1.28. Without the profiles it decodes
+	 * these streams in software.
 	 */
 	v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
@@ -1273,13 +1277,16 @@ static int vdec_init_ctrls(struct vdec_inst *inst)
 			       V4L2_MPEG_VIDEO_H264_LEVEL_5_1, 0,
 			       V4L2_MPEG_VIDEO_H264_LEVEL_4_1);
 	v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
-			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE, 0,
+			       ten_bit ? V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 :
+					 V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE, 0,
 			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
 	v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1);
 	v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
-			       V4L2_MPEG_VIDEO_VP9_PROFILE_0, 0,
+			       ten_bit ? V4L2_MPEG_VIDEO_VP9_PROFILE_2 :
+					 V4L2_MPEG_VIDEO_VP9_PROFILE_0,
+			       BIT(V4L2_MPEG_VIDEO_VP9_PROFILE_1),
 			       V4L2_MPEG_VIDEO_VP9_PROFILE_0);
 	if (hdl->error)
 		return hdl->error;
