@@ -73,6 +73,7 @@ struct s5kgn9_mode {
 	u32 height;
 	u32 hts;
 	u32 vts_def;
+	u32 vts_min;
 	u32 link_freq;	/* index into s5kgn9_link_freq_menu_items */
 	u32 pd_height;	/* lines with phase detection pixels */
 	const struct cci_reg_sequence *regs;
@@ -1754,13 +1755,14 @@ static const struct cci_reg_sequence s5kgn9_2040x1536_regs[] = {
 	{ CCI_REG16(0x081e), 0x1000 },
 };
 
-/* both with the full field of view at 30 fps */
+/* both with the full field of view at 30 fps, the second one at up to 120 */
 static const struct s5kgn9_mode s5kgn9_modes[] = {
 	{
 		.width = S5KGN9_WIDTH,
 		.height = S5KGN9_HEIGHT,
 		.hts = 5280,
 		.vts_def = 6538,
+		.vts_min = 6538,
 		.link_freq = 0,
 		.pd_height = 3056,
 		.regs = s5kgn9_prev_regs,
@@ -1771,6 +1773,7 @@ static const struct s5kgn9_mode s5kgn9_modes[] = {
 		.height = 1536,
 		.hts = 2816,
 		.vts_def = 12288,
+		.vts_min = 3072,
 		.link_freq = 1,
 		.pd_height = 756,
 		.regs = s5kgn9_2040x1536_regs,
@@ -2023,7 +2026,7 @@ static void s5kgn9_set_mode(struct s5kgn9 *s5kgn9,
 	s5kgn9->cur_mode = mode;
 	__v4l2_ctrl_s_ctrl(s5kgn9->link_freq, mode->link_freq);
 	__v4l2_ctrl_modify_range(s5kgn9->hblank, hblank, hblank, 1, hblank);
-	__v4l2_ctrl_modify_range(s5kgn9->vblank, vblank,
+	__v4l2_ctrl_modify_range(s5kgn9->vblank, mode->vts_min - mode->height,
 				 S5KGN9_VTS_MAX - mode->height, 1, vblank);
 	__v4l2_ctrl_s_ctrl(s5kgn9->vblank, vblank);
 }
@@ -2181,7 +2184,7 @@ static int s5kgn9_init_controls(struct s5kgn9 *s5kgn9)
 
 	s5kgn9->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &s5kgn9_ctrl_ops,
 					    V4L2_CID_VBLANK,
-					    mode->vts_def - mode->height,
+					    mode->vts_min - mode->height,
 					    S5KGN9_VTS_MAX - mode->height,
 					    1, mode->vts_def - mode->height);
 
