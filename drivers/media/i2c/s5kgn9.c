@@ -18,6 +18,7 @@
 #include <linux/types.h>
 #include <linux/units.h>
 
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -49,6 +50,8 @@
 
 #define S5KGN9_DEFAULT_CLK_FREQ		(24 * HZ_PER_MHZ)
 #define S5KGN9_MBUS_CODE		MEDIA_BUS_FMT_SGRBG10_1X10
+#define S5KGN9_PD_MBUS_CODE	MEDIA_BUS_FMT_Y10_1X10
+#define S5KGN9_PD_WIDTH		512
 #define S5KGN9_PIXEL_RATE		1040000000ULL
 #define S5KGN9_SLEEP_US			(2 * USEC_PER_MSEC)
 
@@ -71,6 +74,7 @@ struct s5kgn9_mode {
 	u32 hts;
 	u32 vts_def;
 	u32 link_freq;	/* index into s5kgn9_link_freq_menu_items */
+	u32 pd_height;	/* lines with phase detection pixels */
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
 };
@@ -1758,6 +1762,7 @@ static const struct s5kgn9_mode s5kgn9_modes[] = {
 		.hts = 5280,
 		.vts_def = 6538,
 		.link_freq = 0,
+		.pd_height = 3056,
 		.regs = s5kgn9_prev_regs,
 		.num_regs = ARRAY_SIZE(s5kgn9_prev_regs),
 	},
@@ -1767,6 +1772,7 @@ static const struct s5kgn9_mode s5kgn9_modes[] = {
 		.hts = 2816,
 		.vts_def = 12288,
 		.link_freq = 1,
+		.pd_height = 756,
 		.regs = s5kgn9_2040x1536_regs,
 		.num_regs = ARRAY_SIZE(s5kgn9_2040x1536_regs),
 	},
@@ -1949,13 +1955,49 @@ static int s5kgn9_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(s5kgn9_modes) ||
-	    fse->code != S5KGN9_MBUS_CODE)
+	if (fse->index >= ARRAY_SIZE(s5kgn9_modes))
+		return -EINVAL;
+	if (fse->code == S5KGN9_PD_MBUS_CODE) {
+		/* not an image format, for the receiver only */
+		fse->min_width = S5KGN9_PD_WIDTH;
+		fse->max_width = S5KGN9_PD_WIDTH;
+		fse->min_height = s5kgn9_modes[fse->index].pd_height;
+		fse->max_height = s5kgn9_modes[fse->index].pd_height;
+		return 0;
+	}
+	if (fse->code != S5KGN9_MBUS_CODE)
 		return -EINVAL;
 	fse->min_width = s5kgn9_modes[fse->index].width;
 	fse->max_width = s5kgn9_modes[fse->index].width;
 	fse->min_height = s5kgn9_modes[fse->index].height;
 	fse->max_height = s5kgn9_modes[fse->index].height;
+	return 0;
+}
+
+/*
+ * The sensor sends the phase detection pixels in lines of their own on another
+ * virtual channel. Lines with the pixels behind the right and behind the left
+ * halves of the lens alternate, 508 pixels and 4 of padding each.
+ */
+static int s5kgn9_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	const struct s5kgn9_mode *mode = to_s5kgn9(sd)->cur_mode;
+
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 2;
+
+	fd->entry[0].pixelcode = S5KGN9_MBUS_CODE;
+	fd->entry[0].length = mode->width * mode->height * 10 / 8;
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+
+	fd->entry[1].stream = 1;
+	fd->entry[1].pixelcode = S5KGN9_PD_MBUS_CODE;
+	fd->entry[1].length = S5KGN9_PD_WIDTH * mode->pd_height * 10 / 8;
+	fd->entry[1].bus.csi2.vc = 1;
+	fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+
 	return 0;
 }
 
@@ -2064,6 +2106,7 @@ static const struct v4l2_subdev_pad_ops s5kgn9_subdev_pad_ops = {
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = s5kgn9_set_format,
 	.get_selection = s5kgn9_get_selection,
+	.get_frame_desc = s5kgn9_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops s5kgn9_subdev_ops = {
