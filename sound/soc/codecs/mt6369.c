@@ -36,6 +36,7 @@ struct mt6369_priv {
 	unsigned int lineout_gain;	/* LOL analog gain (ANA_CON129), 0..0x12 */
 	unsigned int rcv_gain;	/* receiver analog gain (ANA_CON133), 0..0x12 */
 	unsigned int hp_gain;	/* headphone analog gain (ANA_CON131/132), 0..0x12 */
+	unsigned int pga_gain;	/* mic preamp gain (ANA_CON1, CON3), 0..5 */
 };
 
 /*
@@ -681,6 +682,15 @@ static void mt6369_adc_enable(struct regmap *regmap, unsigned int adc,
 	usleep_range(500, 520);
 }
 
+/* Both channels have the same gain, in bits 0 to 2 of the ADC registers. */
+static void mt6369_pga_set_gain(struct mt6369_priv *priv)
+{
+	regmap_update_bits(priv->regmap, MT6369_AUDENC_ANA_CON1, 0x7,
+			   priv->pga_gain);
+	regmap_update_bits(priv->regmap, MT6369_AUDENC_ANA_CON3, 0x7,
+			   priv->pga_gain);
+}
+
 /* Uplink (microphone) capture path: preamps, ADCs, MTKAIF TX and the UL SRC. */
 static int mt_mic_event(struct snd_soc_dapm_widget *w,
 			struct snd_kcontrol *kcontrol, int event)
@@ -692,13 +702,10 @@ static int mt_mic_event(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		priv->ul_active = true;
-		/*
-		 * mic preamp (PGA) and ADC, both channels. The gain in the ADC
-		 * registers is 24 dB, which the stock codec uses as well.
-		 */
+		/* mic preamp (PGA) and ADC, both channels */
 		mt6369_mic_select(priv);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x44);
-		regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON3, 0x7, 0x4);
+		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x40);
+		mt6369_pga_set_gain(priv);
 		usleep_range(1000, 1050);
 		mt6369_adc_enable(regmap, MT6369_AUDENC_ANA_CON1,
 				  MT6369_AUDENC_ANA_CON10);
@@ -1249,9 +1256,45 @@ static int mt6369_put_mic_switch(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+/* 0 to 30 dB, also cached for the power sequence */
+#define MT6369_PGA_GAIN_MAX		5
+static const DECLARE_TLV_DB_SCALE(pga_gain_tlv, 0, 600, 0);
+
+static int mt6369_get_pga_gain(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	ucontrol->value.integer.value[0] = priv->pga_gain;
+	return 0;
+}
+
+static int mt6369_put_pga_gain(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	unsigned int gain = ucontrol->value.integer.value[0];
+
+	if (gain > MT6369_PGA_GAIN_MAX)
+		return -EINVAL;
+	if (gain == priv->pga_gain)
+		return 0;
+
+	priv->pga_gain = gain;
+	if (priv->ul_active)
+		mt6369_pga_set_gain(priv);
+
+	return 1;
+}
+
 static const struct snd_kcontrol_new mt6369_snd_controls[] = {
 	SOC_SINGLE_BOOL_EXT("Mic Capture Switch", 0, mt6369_get_mic_switch,
 			    mt6369_put_mic_switch),
+	SOC_SINGLE_EXT_TLV("PGA Capture Volume", MT6369_AUDENC_ANA_CON1, 0,
+			   MT6369_PGA_GAIN_MAX, 0, mt6369_get_pga_gain,
+			   mt6369_put_pga_gain, pga_gain_tlv),
 	SOC_SINGLE_EXT_TLV("Lineout Playback Volume", MT6369_AUDDEC_ANA_CON129, 0,
 			   MT6369_OUT_GAIN_MAX, 0, mt6369_get_out_gain,
 			   mt6369_put_out_gain, out_gain_tlv),
@@ -1371,6 +1414,7 @@ static int mt6369_platform_driver_probe(struct platform_device *pdev)
 	priv->lineout_gain = 0x09;	/* -1 dB, stock speaker default */
 	priv->rcv_gain = MT6369_RCV_GAIN;	/* -10 dB, stock receiver default */
 	priv->hp_gain = MT6369_DL_GAIN_N_10DB;
+	priv->pga_gain = 4;		/* 24 dB */
 	priv->regmap = dev_get_regmap(dev->parent, NULL);
 	if (!priv->regmap)
 		return dev_err_probe(dev, -ENODEV, "failed to get parent regmap\n");
