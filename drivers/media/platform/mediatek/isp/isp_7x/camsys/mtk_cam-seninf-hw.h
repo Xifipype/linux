@@ -72,7 +72,7 @@ int mtk_cam_seninf_set_cammux_vc(struct seninf_ctx *ctx, int cam_mux,
 				 int dt_en);
 int mtk_cam_seninf_cammux_to_mux(int cam_mux);
 int mtk_cam_seninf_set_cammux_tag(struct seninf_ctx *ctx, int cam_mux,
-				  int vc_sel, int dt_sel, int tag, bool first);
+				  int vc_sel, int dt_sel, int tag, bool enable);
 int mtk_cam_seninf_set_cammux_src(struct seninf_ctx *ctx, int src,
 				  int target);
 int mtk_cam_seninf_set_vc(struct seninf_ctx *ctx, u32 seninf_idx,

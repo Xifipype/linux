@@ -381,10 +381,10 @@ int mtk_cam_seninf_set_cammux_vc(struct seninf_ctx *ctx, int cam_mux,
 
 /*
  * Map a VC/DT pair to a capture tag. Each register page holds four tags;
- * "first" marks the tag that starts a frame.
+ * nothing is captured for a tag that is not enabled.
  */
 int mtk_cam_seninf_set_cammux_tag(struct seninf_ctx *ctx, int cam_mux,
-				  int vc_sel, int dt_sel, int tag, bool first)
+				  int vc_sel, int dt_sel, int tag, bool enable)
 {
 	void __iomem *base;
 	u32 shift;
@@ -396,9 +396,9 @@ int mtk_cam_seninf_set_cammux_tag(struct seninf_ctx *ctx, int cam_mux,
 	shift = (tag % 4) * 8;
 	seninf_rmw(base, CAM_MUX_PCSR_OPT, CAM_MUX_PCSR_TAG_PAGE, tag / 4);
 	seninf_rmw(base, CAM_MUX_PCSR_TAG_VC, GENMASK(7, 0) << shift,
-		   (first ? BIT(7) : 0) | (vc_sel & 0x1f));
+		   (enable ? BIT(7) : 0) | (vc_sel & 0x1f));
 	seninf_rmw(base, CAM_MUX_PCSR_TAG_DT, GENMASK(7, 0) << shift,
-		   (first ? BIT(7) : 0) | (dt_sel & 0x3f));
+		   (enable ? BIT(7) : 0) | (dt_sel & 0x3f));
 
 	return 0;
 }
@@ -463,8 +463,12 @@ int mtk_cam_seninf_set_vc(struct seninf_ctx *ctx, u32 seninf_idx,
 	for (i = 0; i < vcinfo->cnt; i++) {
 		u32 di = SENINF_CSI2_DI_CTRL(i);
 
+		if (vcinfo->vc[i].feature == VC_PDAF_STATS &&
+		    ctx->pad2cam[vcinfo->vc[i].out_pad] == 0xff)
+			continue;
+
 		seninf_rmw(csi2, di, SENINF_CSI2_DI_DT, vcinfo->vc[i].dt);
-		seninf_rmw(csi2, di, SENINF_CSI2_DI_VC, 0);
+		seninf_rmw(csi2, di, SENINF_CSI2_DI_VC, vcinfo->vc[i].vc);
 		seninf_rmw(csi2, di, SENINF_CSI2_DI_GRP, 1);
 		seninf_set(csi2, di, SENINF_CSI2_DI_EN);
 		seninf_set(csi2, SENINF_CSI2_CH_CTRL(0),

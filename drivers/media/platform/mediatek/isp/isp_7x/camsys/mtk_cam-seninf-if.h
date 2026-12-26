@@ -12,6 +12,8 @@ int mtk_cam_seninf_set_pixelmode(struct v4l2_subdev *sd, int pad_id,
 
 int mtk_cam_seninf_set_camtg(struct v4l2_subdev *sd, int pad_id, int camtg);
 
+void mtk_cam_seninf_get_pd(struct v4l2_subdev *sd, u32 *width, u32 *height);
+
 int mtk_cam_seninf_calc_pixelrate(struct device *dev, s64 width, s64 height,
 				  s64 hblank, s64 vblank, int fps_n, int fps_d,
 				  s64 sensor_pixel_rate);

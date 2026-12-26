@@ -136,6 +136,68 @@ unsigned int mtk_cam_seninf_get_vc_feature(struct v4l2_subdev *sd,
 	return VC_NONE;
 }
 
+/* Lines with phase detection pixels, on another channel than the image */
+static void mtk_cam_seninf_get_pd_vc(struct seninf_ctx *ctx)
+{
+	struct seninf_vcinfo *vcinfo = &ctx->vcinfo;
+	struct v4l2_mbus_frame_desc_entry *entry;
+	struct v4l2_subdev_frame_size_enum fse = {
+		.pad = ctx->sensor_pad_idx,
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+	};
+	struct v4l2_mbus_frame_desc fd;
+	struct seninf_vc *vc;
+	unsigned int i;
+
+	vcinfo->pd_width = 0;
+	vcinfo->pd_height = 0;
+
+	if (v4l2_subdev_call(ctx->sensor_sd, pad, get_frame_desc,
+			     ctx->sensor_pad_idx, &fd) ||
+	    fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return;
+
+	for (i = 0; i < fd.num_entries; i++) {
+		entry = &fd.entry[i];
+		if (entry->pixelcode == MEDIA_BUS_FMT_Y10_1X10)
+			break;
+	}
+	if (i == fd.num_entries)
+		return;
+
+	/* the descriptor has the total length only, look for the size */
+	for (fse.code = entry->pixelcode;
+	     !v4l2_subdev_call_state_active(ctx->sensor_sd, pad,
+					    enum_frame_size, &fse);
+	     fse.index++) {
+		if (fse.max_width * fse.max_height * 10 / 8 != entry->length)
+			continue;
+
+		vc = &vcinfo->vc[vcinfo->cnt++];
+		vc->vc = entry->bus.csi2.vc;
+		vc->dt = entry->bus.csi2.dt;
+		vc->feature = VC_PDAF_STATS;
+		vc->out_pad = PAD_SRC_PDAF0;
+		vcinfo->pd_width = fse.max_width;
+		vcinfo->pd_height = fse.max_height;
+		return;
+	}
+}
+
+/*
+ * Get the size of the phase detection lines that the sensor sends besides the
+ * image, 0 if there are none. They are captured with the second tag if
+ * PAD_SRC_PDAF0 gets the same cam mux as the image.
+ */
+void mtk_cam_seninf_get_pd(struct v4l2_subdev *sd, u32 *width, u32 *height)
+{
+	struct seninf_ctx *ctx = container_of(sd, struct seninf_ctx, subdev);
+
+	*width = ctx->vcinfo.pd_width;
+	*height = ctx->vcinfo.pd_height;
+}
+EXPORT_SYMBOL_GPL(mtk_cam_seninf_get_pd);
+
 int mtk_cam_seninf_get_vcinfo(struct seninf_ctx *ctx)
 {
 	struct seninf_vcinfo *vcinfo = &ctx->vcinfo;
@@ -177,6 +239,8 @@ int mtk_cam_seninf_get_vcinfo(struct seninf_ctx *ctx)
 	default:
 		return -1;
 	}
+
+	mtk_cam_seninf_get_pd_vc(ctx);
 
 	return 0;
 }

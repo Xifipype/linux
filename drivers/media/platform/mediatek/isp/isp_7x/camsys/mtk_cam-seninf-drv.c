@@ -487,6 +487,15 @@ static int config_hw(struct seninf_ctx *ctx)
 
 		vc->cam = ctx->pad2cam[vc->out_pad];
 
+		/* another tag of the cam mux that has the image */
+		if (vc->feature == VC_PDAF_STATS) {
+			if (vc->cam != 0xff)
+				mtk_cam_seninf_set_cammux_tag(ctx, vc->cam,
+							      vc->vc, vc->dt,
+							      1, true);
+			continue;
+		}
+
 		/* a cam mux can only be fed by the muxes of its own range */
 		mux = NULL;
 		if (vc->cam != 0xff) {
@@ -530,7 +539,7 @@ static int config_hw(struct seninf_ctx *ctx)
 			mtk_cam_seninf_set_cammux_vc(ctx, vc->cam,
 						     vc_sel, dt_sel,
 						     dt_en, dt_en);
-			/* CAMSV captures tag 0 */
+			/* CAMSV captures the image as tag 0 */
 			mtk_cam_seninf_set_cammux_tag(ctx, vc->cam, vc_sel,
 						      dt_sel, 0, true);
 			mtk_cam_seninf_set_cammux_src(ctx, vc->mux, vc->cam);
