@@ -157,10 +157,14 @@
 	bluetooth@18800000 {
 		compatible = "mediatek,mt6878-bluetooth";
 		reg = <0x0 0x18000000 0x0 0x61000>,
-		      <0x0 0x18800000 0x0 0x21000>;
-		reg-names = "conn", "bgf";
-		interrupts = <GIC_SPI 693 IRQ_TYPE_LEVEL_HIGH 0>;
+		      <0x0 0x18800000 0x0 0x21000>,
+		      <0x0 0x18830000 0x0 0x2000>,
+		      <0x0 0x18840000 0x0 0x20000>;
+		reg-names = "conn", "bgf", "sco", "sco-sram";
+		interrupts = <GIC_SPI 693 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 130 IRQ_TYPE_LEVEL_HIGH 0>;
 		mediatek,connsys = <&consys>;
+		mediatek,infracfg = <&infracfg_ao>;
 		/* Locally-administered default BD address (little-endian) */
 		local-bd-address = [42 61 6c 61 67 02];
 	};
