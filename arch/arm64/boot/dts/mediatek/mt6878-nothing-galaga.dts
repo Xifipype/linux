@@ -1414,7 +1414,7 @@
 				remote-endpoint = <&seninf_csi1_in>;
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
 				data-lanes = <1 2 3>;
-				link-frequencies = /bits/ 64 <1920000000>;
+				link-frequencies = /bits/ 64 <957600000 965580000>;
 			};
 		};
 	};
