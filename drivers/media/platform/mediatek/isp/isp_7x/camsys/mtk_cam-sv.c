@@ -128,7 +128,6 @@
 #define CAMSV_TAG_PD			1
 /* give up the phase detection lines if this many frames came without them */
 #define CAMSV_PD_MAX_MISSING		8
-#define CAMSV_MIN_BUFFERS		2
 #define CAMSV_MAX_WIDTH			8192
 #define CAMSV_MAX_HEIGHT		8192
 #define CAMSV_STRIDE_ALIGN		64
@@ -993,12 +992,16 @@ static int camsv_register_video(struct mtk_camsv *sv)
 	q->ops = &camsv_vb2_ops;
 	q->mem_ops = &vb2_dma_contig_memops;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-	q->min_queued_buffers = CAMSV_MIN_BUFFERS;
 	q->lock = &sv->lock;
 	q->dev = sv->dev;
 	ret = vb2_queue_init(q);
 	if (ret)
 		return ret;
+	/*
+	 * Set after vb2_queue_init(), which would ask for one buffer more: the
+	 * largest pictures of the sensors take 100 MB.
+	 */
+	q->min_queued_buffers = 1;
 
 	sv->pad.flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
 	vdev->entity.ops = &camsv_entity_ops;
