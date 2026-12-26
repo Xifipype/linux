@@ -90,7 +90,7 @@ static const struct vdec_codec {
 };
 
 static const u32 vdec_frame_formats[] = {
-	V4L2_PIX_FMT_MM21, V4L2_PIX_FMT_MT2110T, V4L2_PIX_FMT_MT2110R, V4L2_PIX_FMT_NV12,
+	V4L2_PIX_FMT_MM21, V4L2_PIX_FMT_MT2110T, V4L2_PIX_FMT_MT2110R,
 };
 
 /*
