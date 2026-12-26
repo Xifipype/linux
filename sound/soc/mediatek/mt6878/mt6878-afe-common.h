@@ -72,6 +72,8 @@ enum {
 	MT6878_MEMIF_VUL9,
 	/* sense signal of the speaker amplifier */
 	MT6878_MEMIF_VUL1,
+	/* speech of the modem, for a headset that is not on the codec */
+	MT6878_MEMIF_VUL4,
 	MT6878_MEMIF_NUM,
 	/*
 	 * Backend DAIs continue the id space after the memifs (the DAI id is
@@ -100,8 +102,9 @@ enum {
 	MT6878_IRQ_8,
 	/* dedicated periodic counter for the VUL9 capture memif */
 	MT6878_IRQ_9,
-	/* the same for VUL1 */
+	/* the same for VUL1 and VUL4 */
 	MT6878_IRQ_10,
+	MT6878_IRQ_11,
 	MT6878_IRQ_NUM,
 };
 

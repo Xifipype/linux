@@ -416,4 +416,15 @@
 #define AFE_CONN_PCM_1_PB_CH1		0x2d40
 #define AFE_CONN_PCM_1_PB_CH2		0x2d60
 
+/*
+ * The same link from and to memory: DL2 into the PCM 1 playback ports, the PCM 1
+ * capture port into the output ports 26/27 that the VUL4 memif reads.
+ */
+#define AFE_CONN_PCM_1_PB_CH1_DL	0x2d44
+#define AFE_CONN_PCM_1_PB_CH2_DL	0x2d64
+#define I_DL2_CH1			4
+#define I_DL2_CH2			5
+#define AFE_CONN_VUL4_CH1_PCM		0x23d0
+#define AFE_CONN_VUL4_CH2_PCM		0x23f0
+
 #endif /* _MT6878_REG_H_ */

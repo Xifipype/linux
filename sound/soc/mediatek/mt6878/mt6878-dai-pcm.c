@@ -10,6 +10,9 @@
  * ports. The modem drives the link once its speech path is on; the AFE side
  * only needs the interface format, rate and enable. Values are reverse
  * engineered from the stock module (snd-soc-mt6878-afe.ko).
+ *
+ * A headset that is not on the codec (USB, Bluetooth) reaches the link through
+ * memory: UL4 records the speech of the modem, DL2 plays to it.
  */
 
 #include <linux/regmap.h>
@@ -22,6 +25,8 @@ static const struct snd_kcontrol_new mtk_pcm_1_playback_ch1_mix[] = {
 				    I_ADDA_UL_CH1, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN_PCM_1_PB_CH1,
 				    I_ADDA_UL_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN_PCM_1_PB_CH1_DL,
+				    I_DL2_CH1, 1, 0),
 };
 
 static const struct snd_kcontrol_new mtk_pcm_1_playback_ch2_mix[] = {
@@ -29,6 +34,18 @@ static const struct snd_kcontrol_new mtk_pcm_1_playback_ch2_mix[] = {
 				    I_ADDA_UL_CH1, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN_PCM_1_PB_CH2,
 				    I_ADDA_UL_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN_PCM_1_PB_CH2_DL,
+				    I_DL2_CH2, 1, 0),
+};
+
+static const struct snd_kcontrol_new mtk_vul4_ch1_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN_VUL4_CH1_PCM,
+				    I_PCM_1_CAP_CH1, 1, 0),
+};
+
+static const struct snd_kcontrol_new mtk_vul4_ch2_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN_VUL4_CH2_PCM,
+				    I_PCM_1_CAP_CH1, 1, 0),
 };
 
 static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
@@ -38,6 +55,10 @@ static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
 	SND_SOC_DAPM_MIXER("PCM_1_PB_CH2", SND_SOC_NOPM, 0, 0,
 			   mtk_pcm_1_playback_ch2_mix,
 			   ARRAY_SIZE(mtk_pcm_1_playback_ch2_mix)),
+	SND_SOC_DAPM_MIXER("VUL4_CH1", SND_SOC_NOPM, 0, 0,
+			   mtk_vul4_ch1_mix, ARRAY_SIZE(mtk_vul4_ch1_mix)),
+	SND_SOC_DAPM_MIXER("VUL4_CH2", SND_SOC_NOPM, 0, 0,
+			   mtk_vul4_ch2_mix, ARRAY_SIZE(mtk_vul4_ch2_mix)),
 
 	SND_SOC_DAPM_SUPPLY("PCM_1_EN", PCM_INTF_CON1, PCM_INTF_CON1_EN_SFT, 0,
 			    NULL, 0),
@@ -51,6 +72,13 @@ static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
 	{"PCM_1_PB_CH1", "ADDA_UL_CH2", "ADDA Capture"},
 	{"PCM_1_PB_CH2", "ADDA_UL_CH1", "ADDA Capture"},
 	{"PCM_1_PB_CH2", "ADDA_UL_CH2", "ADDA Capture"},
+	{"PCM_1_PB_CH1", "DL2_CH1", "DL2"},
+	{"PCM_1_PB_CH2", "DL2_CH2", "DL2"},
+
+	{"VUL4_CH1", "PCM_1_CAP_CH1", "PCM 1 Capture"},
+	{"VUL4_CH2", "PCM_1_CAP_CH1", "PCM 1 Capture"},
+	{"UL4", NULL, "VUL4_CH1"},
+	{"UL4", NULL, "VUL4_CH2"},
 
 	{"PCM 1 Playback", NULL, "PCM_1_PB_CH1"},
 	{"PCM 1 Playback", NULL, "PCM_1_PB_CH2"},
