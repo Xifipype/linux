@@ -14,6 +14,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -126,6 +127,12 @@
 #define CAMSV_MAX_HEIGHT		8192
 #define CAMSV_STRIDE_ALIGN		64
 
+/*
+ * The fastest sensor modes deliver 964 Mpixel per second within a line, and
+ * real time clients like this one get 86 % of the DRAM bandwidth.
+ */
+#define CAMSV_PEAK_KBPS(bpp)		((bpp) * 1000000 / 86 * 100)
+
 struct mtk_camsv_format {
 	u32 code;
 	u32 fourcc;
@@ -163,6 +170,7 @@ struct mtk_camsv {
 	void __iomem *camsys;
 	struct clk_bulk_data *clks;
 	int num_clks;
+	struct icc_path *icc;
 	u32 id;
 	u32 cammux_id;
 
@@ -632,6 +640,8 @@ static int camsv_start_streaming(struct vb2_queue *vq, unsigned int count)
 	if (ret)
 		goto err_pipeline;
 
+	icc_set_bw(sv->icc, CAMSV_PEAK_KBPS(sv->cfmt->bpp), 0);
+
 	sv->sequence = 0;
 	ret = camsv_hw_start(sv);
 	if (ret)
@@ -655,6 +665,7 @@ err_hw:
 	spin_unlock_irq(&sv->buf_lock);
 	camsv_hw_stop(sv);
 err_pm:
+	icc_set_bw(sv->icc, 0, 0);
 	pm_runtime_put(sv->dev);
 err_pipeline:
 	video_device_pipeline_stop(&sv->vdev);
@@ -675,6 +686,7 @@ static void camsv_stop_streaming(struct vb2_queue *vq)
 	spin_unlock_irq(&sv->buf_lock);
 
 	camsv_hw_stop(sv);
+	icc_set_bw(sv->icc, 0, 0);
 	pm_runtime_put(sv->dev);
 	video_device_pipeline_stop(&sv->vdev);
 
@@ -1049,6 +1061,10 @@ static int camsv_probe(struct platform_device *pdev)
 	sv->num_clks = devm_clk_bulk_get_all(dev, &sv->clks);
 	if (sv->num_clks < 0)
 		return dev_err_probe(dev, sv->num_clks, "failed to get clocks\n");
+
+	sv->icc = devm_of_icc_get(dev, NULL);
+	if (IS_ERR(sv->icc))
+		return dev_err_probe(dev, PTR_ERR(sv->icc), "failed to get DRAM path\n");
 
 	/*
 	 * The image DMA reaches the DRAM through the multimedia SMI common,
