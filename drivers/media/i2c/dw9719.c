@@ -72,6 +72,19 @@
 #define DW9800K_MODE_SAC_SHIFT		6
 #define DW9800K_DEFAULT_VCM_FREQ		0x10
 
+/* bidirectional actuators, at rest in the middle of the range */
+#define CN3968_REST_POS			512
+#define CN3968_MODE			0x48
+#define CN3968_VCM_FREQ			0x01
+#define CN3968_VCM_PRELOAD		0x35
+
+#define PD9302A_MODE			0x80
+#define PD9302A_VCM_FREQ		0x39
+/* CN3938V, fitted in place of the PD9302A in some modules */
+#define CN3938V_ID			0xF0
+#define CN3938V_MODE			0x10
+#define CN3938V_VCM_FREQ		0x6F
+
 #define to_dw9719_device(x) container_of(x, struct dw9719_device, sd)
 
 enum dw9719_model {
@@ -79,6 +92,8 @@ enum dw9719_model {
 	DW9719,
 	DW9761,
 	DW9800K,
+	CN3968,
+	PD9302A,
 };
 
 struct dw9719_device {
@@ -90,6 +105,7 @@ struct dw9719_device {
 	u32 mode_low_bits;
 	u32 sac_mode;
 	u32 vcm_freq;
+	u32 rest_pos;
 
 	struct dw9719_v4l2_ctrls {
 		struct v4l2_ctrl_handler handler;
@@ -144,6 +160,20 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 			dw9719->sac_mode = DW9800K_DEFAULT_SAC;
 			dw9719->vcm_freq = DW9800K_DEFAULT_VCM_FREQ;
 			goto props;
+		case CN3968:
+			dw9719->mode_low_bits = CN3968_MODE;
+			dw9719->vcm_freq = CN3968_VCM_FREQ;
+			goto configure;
+		case PD9302A:
+			cci_read(dw9719->regmap, DW9719_INFO, &val, &ret);
+			if (!ret && val == CN3938V_ID) {
+				dw9719->mode_low_bits = CN3938V_MODE;
+				dw9719->vcm_freq = CN3938V_VCM_FREQ;
+			} else {
+				dw9719->mode_low_bits = PD9302A_MODE;
+				dw9719->vcm_freq = PD9302A_VCM_FREQ;
+			}
+			goto configure;
 		default:
 			break;
 		}
@@ -187,7 +217,18 @@ props:
 					 &dw9719->vcm_freq);
 	}
 
+configure:
 	switch (dw9719->model) {
+	case CN3968:
+		cci_write(dw9719->regmap, DW9719_MODE, dw9719->mode_low_bits, &ret);
+		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
+		cci_write(dw9719->regmap, DW9761_VCM_PRELOAD, CN3968_VCM_PRELOAD, &ret);
+		break;
+	case PD9302A:
+		cci_write(dw9719->regmap, DW9719_CONTROL, DW9719_ENABLE_RINGING, &ret);
+		cci_write(dw9719->regmap, DW9719_MODE, dw9719->mode_low_bits, &ret);
+		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
+		break;
 	case DW9800K:
 		cci_write(dw9719->regmap, DW9719_CONTROL, DW9719_ENABLE_RINGING, &ret);
 		cci_write(dw9719->regmap, DW9719_MODE,
@@ -231,6 +272,23 @@ static int dw9719_t_focus_abs(struct dw9719_device *dw9719, s32 value)
 	return cci_write(dw9719->regmap, reg, value, NULL);
 }
 
+/* move in small steps, the lens clicks when it jumps */
+static int dw9719_ramp(struct dw9719_device *dw9719, int pos, int target)
+{
+	int ret;
+
+	while (pos != target) {
+		pos += clamp(target - pos, -DW9719_CTRL_STEPS, DW9719_CTRL_STEPS);
+		ret = dw9719_t_focus_abs(dw9719, pos);
+		if (ret)
+			return ret;
+
+		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
+	}
+
+	return 0;
+}
+
 static int dw9719_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct dw9719_device *dw9719 = container_of(ctrl->handler,
@@ -264,16 +322,10 @@ static int dw9719_suspend(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct dw9719_device *dw9719 = to_dw9719_device(sd);
 	int ret;
-	int val;
 
-	for (val = dw9719->ctrls.focus->val; val >= 0;
-	     val -= DW9719_CTRL_STEPS) {
-		ret = dw9719_t_focus_abs(dw9719, val);
-		if (ret)
-			return ret;
-
-		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
-	}
+	ret = dw9719_ramp(dw9719, dw9719->ctrls.focus->val, dw9719->rest_pos);
+	if (ret)
+		return ret;
 
 	return dw9719_power_down(dw9719);
 }
@@ -282,27 +334,16 @@ static int dw9719_resume(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct dw9719_device *dw9719 = to_dw9719_device(sd);
-	int current_focus = dw9719->ctrls.focus->val;
 	int ret;
-	int val;
 
 	ret = dw9719_power_up(dw9719, false);
 	if (ret)
 		return ret;
 
-	for (val = current_focus % DW9719_CTRL_STEPS; val < current_focus;
-	     val += DW9719_CTRL_STEPS) {
-		ret = dw9719_t_focus_abs(dw9719, val);
-		if (ret)
-			goto err_power_down;
+	ret = dw9719_ramp(dw9719, dw9719->rest_pos, dw9719->ctrls.focus->val);
+	if (ret)
+		dw9719_power_down(dw9719);
 
-		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
-	}
-
-	return 0;
-
-err_power_down:
-	dw9719_power_down(dw9719);
 	return ret;
 }
 
@@ -332,7 +373,8 @@ static int dw9719_init_controls(struct dw9719_device *dw9719)
 
 	dw9719->ctrls.focus = v4l2_ctrl_new_std(&dw9719->ctrls.handler, ops,
 						V4L2_CID_FOCUS_ABSOLUTE, 0,
-						DW9719_MAX_FOCUS_POS, 1, 0);
+						DW9719_MAX_FOCUS_POS, 1,
+						dw9719->rest_pos);
 
 	if (dw9719->ctrls.handler.error) {
 		dev_err(dw9719->dev, "Error initialising v4l2 ctrls\n");
@@ -360,6 +402,8 @@ static int dw9719_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	dw9719->model = (enum dw9719_model)(uintptr_t)i2c_get_match_data(client);
+	if (dw9719->model == CN3968 || dw9719->model == PD9302A)
+		dw9719->rest_pos = CN3968_REST_POS;
 
 	dw9719->regmap = devm_cci_regmap_init_i2c(client, 8);
 	if (IS_ERR(dw9719->regmap))
@@ -444,6 +488,8 @@ static const struct i2c_device_id dw9719_id_table[] = {
 	{ .name = "dw9719", .driver_data = (kernel_ulong_t)DW9719 },
 	{ .name = "dw9761", .driver_data = (kernel_ulong_t)DW9761 },
 	{ .name = "dw9800k", .driver_data = (kernel_ulong_t)DW9800K },
+	{ .name = "cn3968", .driver_data = (kernel_ulong_t)CN3968 },
+	{ .name = "pd9302a", .driver_data = (kernel_ulong_t)PD9302A },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, dw9719_id_table);
@@ -453,6 +499,8 @@ static const struct of_device_id dw9719_of_table[] = {
 	{ .compatible = "dongwoon,dw9719", .data = (const void *)DW9719 },
 	{ .compatible = "dongwoon,dw9761", .data = (const void *)DW9761 },
 	{ .compatible = "dongwoon,dw9800k", .data = (const void *)DW9800K },
+	{ .compatible = "mediatek,cn3968", .data = (const void *)CN3968 },
+	{ .compatible = "mediatek,pd9302a", .data = (const void *)PD9302A },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, dw9719_of_table);
