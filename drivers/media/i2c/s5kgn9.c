@@ -1058,6 +1058,24 @@ static const struct v4l2_ctrl_ops s5kgn9_ctrl_ops = {
 	.s_ctrl = s5kgn9_set_ctrl,
 };
 
+/* reset and start the sensor's microcontroller, which the tables patch */
+static int s5kgn9_start_mcu(struct s5kgn9 *s5kgn9)
+{
+	int ret = 0;
+
+	cci_write(s5kgn9->regmap, CCI_REG16(0xfcfc), 0x4000, &ret);
+	cci_write(s5kgn9->regmap, CCI_REG16(0x0000), 0x0009, &ret);
+	cci_write(s5kgn9->regmap, CCI_REG16(0x6018), 0x0001, &ret);
+	fsleep(1 * USEC_PER_MSEC);
+	cci_write(s5kgn9->regmap, CCI_REG16(0x7002), 0x0008, &ret);
+	cci_write(s5kgn9->regmap, CCI_REG16(0x7004), 0x1770, &ret);
+	cci_write(s5kgn9->regmap, CCI_REG16(0x70b8), 0x0c82, &ret);
+	cci_write(s5kgn9->regmap, CCI_REG16(0x6014), 0x0001, &ret);
+	fsleep(16 * USEC_PER_MSEC);
+
+	return ret;
+}
+
 static int s5kgn9_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct s5kgn9 *s5kgn9 = to_s5kgn9(sd);
@@ -1070,6 +1088,10 @@ static int s5kgn9_s_stream(struct v4l2_subdev *sd, int enable)
 		ret = pm_runtime_resume_and_get(s5kgn9->dev);
 		if (ret < 0)
 			goto unlock;
+
+		ret = s5kgn9_start_mcu(s5kgn9);
+		if (ret)
+			goto err_rpm_put;
 
 		ret = cci_multi_reg_write(s5kgn9->regmap, s5kgn9_init_regs,
 					  ARRAY_SIZE(s5kgn9_init_regs), NULL);
@@ -1367,7 +1389,7 @@ static int s5kgn9_probe(struct i2c_client *client)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
 
-	s5kgn9->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	s5kgn9->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(s5kgn9->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(s5kgn9->reset_gpio),
 				     "failed to get reset gpio\n");
