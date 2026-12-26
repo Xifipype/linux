@@ -231,6 +231,7 @@ static const struct ccci_bus_prot md_bus_prot[] = {
 #define CCCI_CONTROL_TX			1
 #define CCCI_SYSTEM_RX			2
 #define CCCI_SYSTEM_TX			3
+#define CCCI_AUDIO_RX			4
 #define CCCI_FS_TX			15
 #define CCCI_RPC_RX			32
 #define CCCI_RPC_TX			33
@@ -1634,22 +1635,33 @@ static __poll_t ccci_port_poll(struct file *file, poll_table *wait)
 /*
  * The RPC server maps the DRDI region: it copies the RF parameter sets of
  * this board variant from the modem image there when the modem asks for it.
+ * The speech daemon maps a region for the data of the modem and one for the
+ * parameters of its speech processing. The offset counts these in pages.
  */
 static int ccci_port_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct ccci_port *port = file->private_data;
 	struct mtk_ccci *ccci = port->ccci;
 	unsigned long size = vma->vm_end - vma->vm_start;
+	int id;
 
-	if (port->rx_ch != CCCI_RPC_RX || !ccci->smem[SMEM_MD_DRDI].valid ||
-	    ccci->smem[SMEM_MD_DRDI].cached || vma->vm_pgoff ||
-	    size > PAGE_ALIGN(ccci->smem[SMEM_MD_DRDI].size))
+	if (port->rx_ch == CCCI_RPC_RX && vma->vm_pgoff == 0)
+		id = SMEM_MD_DRDI;
+	else if (port->rx_ch == CCCI_AUDIO_RX && vma->vm_pgoff == 0)
+		id = SMEM_RAW_AUDIO;
+	else if (port->rx_ch == CCCI_AUDIO_RX && vma->vm_pgoff == 1)
+		id = SMEM_RAW_USIP;
+	else
+		return -EINVAL;
+
+	if (!ccci->smem[id].valid || ccci->smem[id].cached ||
+	    size > PAGE_ALIGN(ccci->smem[id].size))
 		return -EINVAL;
 
 	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	return remap_pfn_range(vma, vma->vm_start,
 			       PHYS_PFN(ccci->nc_smem_phys +
-					ccci->smem[SMEM_MD_DRDI].ap_offset),
+					ccci->smem[id].ap_offset),
 			       size, vma->vm_page_prot);
 }
 
