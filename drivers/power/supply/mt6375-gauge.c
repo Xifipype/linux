@@ -187,6 +187,7 @@ struct mt6375_gauge_data {
 
 	/* Coulomb tracker anchor, captured at rest from the OCV estimate. */
 	bool cc_anchored;
+	bool zcv_used;		/* it only tells the charge at power-on */
 	int anchor_soc;
 	s64 anchor_charge_uah;
 	/* When the current last dropped below MT6375_GAUGE_REST_UA, or 0 */
@@ -544,12 +545,13 @@ static int mt6375_gauge_get_capacity(struct mt6375_gauge_data *ddata, int *cap)
 	if (!ddata->cc_anchored) {
 		int zcv_uv, zcv_soc = ocv_soc;
 
-		if (!mt6375_gauge_get_pwron_zcv(ddata, &zcv_uv)) {
+		if (!ddata->zcv_used && !mt6375_gauge_get_pwron_zcv(ddata, &zcv_uv)) {
 			int s = power_supply_batinfo_ocv2cap(ddata->info,
 							     zcv_uv, 25);
 			if (s >= 0)
 				zcv_soc = clamp(s, 0, 100);
 		}
+		ddata->zcv_used = true;
 		ddata->anchor_soc = zcv_soc;
 		ddata->anchor_charge_uah = charge_uah;
 		ddata->cc_anchored = true;
