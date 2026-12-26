@@ -24,6 +24,7 @@
 #define DVFSRC_TGT_LEVEL_IDLE		0x00
 #define DVFSRC_V1_LEVEL_CURRENT_LEVEL	GENMASK(31, 16)
 
+#define DVFSRC_V4_LEVEL_CURRENT_LEVEL	GENMASK(6, 0)
 #define DVFSRC_V4_LEVEL_TARGET_LEVEL	GENMASK(15, 8)
 #define DVFSRC_V4_LEVEL_TARGET_PRESENT	BIT(16)
 
@@ -85,6 +86,7 @@ struct mtk_dvfsrc {
 	const struct dvfsrc_opp_desc *curr_opps;
 	void __iomem *regs;
 	int dram_type;
+	bool off;
 };
 
 struct dvfsrc_soc_data {
@@ -123,6 +125,16 @@ struct dvfsrc_soc_data {
 	 * hardware value for each bandwidth type.
 	 */
 	const u32 *const bw_min_constraints;
+
+	/**
+	 * @boot_vcore_level - Vcore level to vote for before the start
+	 *
+	 * Set for hardware that nobody uses before the kernel does. It starts
+	 * with this vote and with one for the fastest DRAM, until the children
+	 * bring those of the consumers. If the firmware refuses to set it up,
+	 * the consumers work with what the bootloader has left.
+	 */
+	const u32 boot_vcore_level;
 };
 
 static u32 dvfsrc_readl(struct mtk_dvfsrc *dvfs, u32 offset)
@@ -324,7 +336,8 @@ static u32 dvfsrc_get_target_level_v4(struct mtk_dvfsrc *dvfsrc)
 
 static u32 dvfsrc_get_current_level_v4(struct mtk_dvfsrc *dvfsrc)
 {
-	u32 level = dvfsrc_readl(dvfsrc, DVFSRC_LEVEL) + 1;
+	u32 val = dvfsrc_readl(dvfsrc, DVFSRC_LEVEL);
+	u32 level = FIELD_GET(DVFSRC_V4_LEVEL_CURRENT_LEVEL, val) + 1;
 
 	/* Valid levels */
 	if (level < dvfsrc->curr_opps->num_opp)
@@ -565,6 +578,11 @@ int mtk_dvfsrc_send_request(const struct device *dev, u32 cmd, u64 data)
 
 	dev_dbg(dvfsrc->dev, "cmd: %d, data: %llu\n", cmd, data);
 
+	/* The DRAM does not follow, but nobody may rely on another voltage */
+	if (dvfsrc->off)
+		return cmd == MTK_DVFSRC_CMD_VCORE_LEVEL ||
+		       cmd == MTK_DVFSRC_CMD_VSCP_LEVEL ? -ENODEV : 0;
+
 	switch (cmd) {
 	case MTK_DVFSRC_CMD_BW:
 		dvfsrc->dvd->set_dram_bw(dvfsrc, data);
@@ -632,6 +650,11 @@ int mtk_dvfsrc_query_info(const struct device *dev, u32 cmd, int *data)
 {
 	struct mtk_dvfsrc *dvfsrc = dev_get_drvdata(dev);
 
+	if (dvfsrc->off) {
+		*data = dvfsrc->curr_opps->opps[dvfsrc->curr_opps->num_opp - 1].vcore_opp;
+		return 0;
+	}
+
 	switch (cmd) {
 	case MTK_DVFSRC_CMD_VCORE_LEVEL:
 		*data = dvfsrc->dvd->get_vcore_level(dvfsrc);
@@ -671,10 +694,15 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 
 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT,
 		      0, 0, 0, 0, 0, 0, &ares);
-	if (ares.a0)
-		return dev_err_probe(&pdev->dev, -EINVAL, "DVFSRC init failed: %lu\n", ares.a0);
+	if (ares.a0) {
+		if (!dvfsrc->dvd->boot_vcore_level)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "DVFSRC init failed: %lu\n", ares.a0);
+		dev_err(&pdev->dev, "DVFSRC init failed: %ld, no scaling\n", ares.a0);
+		dvfsrc->off = true;
+	}
 
-	dvfsrc->dram_type = ares.a1;
+	dvfsrc->dram_type = dvfsrc->off ? 0 : ares.a1;
 	dev_dbg(&pdev->dev, "DRAM Type: %d\n", dvfsrc->dram_type);
 
 	/* Newer versions of the DVFSRC MCU have pre-programmed gear tables */
@@ -687,9 +715,18 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 	}
 	platform_set_drvdata(pdev, dvfsrc);
 
+	if (dvfsrc->dvd->boot_vcore_level && !dvfsrc->off) {
+		dvfsrc->dvd->set_vcore_level(dvfsrc, dvfsrc->dvd->boot_vcore_level);
+		dvfsrc->dvd->set_dram_peak_bw(dvfsrc, U32_MAX);
+		dvfsrc->dvd->set_dram_hrt_bw(dvfsrc, U32_MAX);
+	}
+
 	ret = devm_of_platform_populate(&pdev->dev);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to populate child devices\n");
+
+	if (dvfsrc->off)
+		return 0;
 
 	/* Everything is set up - make it run! */
 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START,
@@ -716,6 +753,55 @@ static const u32 dvfsrc_bw_max_constr_v2[DVFSRC_BW_MAX] = {
 	[DVFSRC_BW_AVG] = 65535,
 	[DVFSRC_BW_PEAK] = 65535,
 	[DVFSRC_BW_HRT] = 1023,
+};
+
+static const u32 dvfsrc_bw_max_constr_v3[DVFSRC_BW_MAX] = {
+	[DVFSRC_BW_AVG] = 1023,
+	[DVFSRC_BW_PEAK] = 1023,
+	[DVFSRC_BW_HRT] = 1023,
+};
+
+static const struct dvfsrc_opp dvfsrc_opp_mt6878[] = {
+	{ 0, 0 }, { 1, 0 }, { 2, 0 }, { 3, 0 },
+	{ 0, 1 }, { 1, 1 }, { 2, 1 }, { 3, 1 },
+	{ 0, 2 }, { 1, 2 }, { 2, 2 }, { 3, 2 },
+	{ 1, 3 }, { 2, 3 }, { 3, 3 }, { 2, 4 },
+	{ 3, 4 }, { 3, 5 }, { 3, 6 },
+};
+
+static const struct dvfsrc_opp_desc dvfsrc_opp_mt6878_desc[] = {
+	[0] = {
+		.opps = dvfsrc_opp_mt6878,
+		.num_opp = ARRAY_SIZE(dvfsrc_opp_mt6878),
+	}
+};
+
+static const u8 mt6878_bw_units[] = {
+	[DVFSRC_BW_AVG] = 100,
+	[DVFSRC_BW_PEAK] = 100,
+	[DVFSRC_BW_HRT] = 30,
+};
+
+static const struct dvfsrc_soc_data mt6878_data = {
+	.opps_desc = dvfsrc_opp_mt6878_desc,
+	.regs = dvfsrc_mt8196_regs,
+	.bw_units = mt6878_bw_units,
+	.calc_dram_bw = dvfsrc_calc_dram_bw_v4,
+	.get_target_level = dvfsrc_get_target_level_v4,
+	.get_current_level = dvfsrc_get_current_level_v4,
+	.get_vcore_level = dvfsrc_get_vcore_level_v2,
+	.get_vscp_level = dvfsrc_get_vscp_level_v2,
+	.set_dram_bw = dvfsrc_set_dram_bw_v1,
+	.set_dram_peak_bw = dvfsrc_set_dram_peak_bw_v1,
+	.set_dram_hrt_bw = dvfsrc_set_dram_hrt_bw_v1,
+	.set_vcore_level = dvfsrc_set_vcore_level_v2,
+	.set_vscp_level = dvfsrc_set_vscp_level_v2,
+	.wait_for_opp_level = dvfsrc_wait_for_opp_level_v2,
+	.wait_for_vcore_level = dvfsrc_wait_for_vcore_level_v1,
+	.bw_max_constraints = dvfsrc_bw_max_constr_v3,
+	.bw_min_constraints = dvfsrc_bw_min_constr_none,
+	/* 600 mV, enough for the display and the multimedia bus at 364 MHz */
+	.boot_vcore_level = 1,
 };
 
 static const struct dvfsrc_opp dvfsrc_opp_mt6893_lp4[] = {
@@ -856,6 +942,7 @@ static const struct dvfsrc_soc_data mt8196_data = {
 };
 
 static const struct of_device_id mtk_dvfsrc_of_match[] = {
+	{ .compatible = "mediatek,mt6878-dvfsrc", .data = &mt6878_data },
 	{ .compatible = "mediatek,mt6893-dvfsrc", .data = &mt6893_data },
 	{ .compatible = "mediatek,mt8183-dvfsrc", .data = &mt8183_data },
 	{ .compatible = "mediatek,mt8195-dvfsrc", .data = &mt8195_data },
