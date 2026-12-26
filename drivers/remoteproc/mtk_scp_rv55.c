@@ -158,6 +158,8 @@
  * in which it stops acking mailbox traffic.
  */
 #define SCP_SENSOR_PERIOD_NS		100000000LL	/* 10 Hz */
+/* for the accelerometer and the gyroscope, in Hz */
+#define SCP_SENSOR_MAX_FREQ		200
 /* fused-filter convergence delay before a one-shot read */
 #define SCP_FUSION_SETTLE_MS		500
 
@@ -388,6 +390,7 @@ struct scp_sensor {
 	u32 gain;
 	bool valid;
 	struct mutex en_lock;		/* guards users/enable transitions */
+	s64 period_ns;			/* set while there are no users */
 	unsigned int users;		/* on-demand enable refcount */
 	bool ev_on;			/* event delivery armed (event sensors) */
 };
@@ -815,12 +818,34 @@ static int scp_read_raw_multi(struct iio_dev *indio,
 		*val_len = 2;
 		return IIO_VAL_FRACTIONAL;
 	case IIO_CHAN_INFO_SAMP_FREQ:
-		vals[0] = NSEC_PER_SEC / s->desc->period_ns;
+		vals[0] = NSEC_PER_SEC / READ_ONCE(s->period_ns);
 		*val_len = 1;
 		return IIO_VAL_INT;
 	default:
 		return -EINVAL;
 	}
+}
+
+static int scp_write_raw(struct iio_dev *indio,
+			 struct iio_chan_spec const *chan,
+			 int val, int val2, long mask)
+{
+	struct scp_sensor *s = iio_to_sensor(indio);
+
+	/* the other sensors change slowly */
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ ||
+	    (s->desc->type != SCP_SENSOR_TYPE_ACCEL &&
+	     s->desc->type != SCP_SENSOR_TYPE_GYRO))
+		return -EINVAL;
+	if (val < 1 || val > SCP_SENSOR_MAX_FREQ || val2)
+		return -EINVAL;
+
+	guard(mutex)(&s->en_lock);
+	if (s->users)
+		return -EBUSY;
+	WRITE_ONCE(s->period_ns, NSEC_PER_SEC / val);
+
+	return 0;
 }
 
 /* event sensors arm/disarm through the on-demand enable path */
@@ -855,6 +880,7 @@ static int scp_write_event_config(struct iio_dev *indio,
 
 static const struct iio_info scp_sensor_iio_info = {
 	.read_raw_multi = scp_read_raw_multi,
+	.write_raw = scp_write_raw,
 	.read_event_config = scp_read_event_config,
 	.write_event_config = scp_write_event_config,
 };
@@ -1207,7 +1233,7 @@ static int scp_sensor_start(struct scp_sensor *s)
 	struct mt6878_scp *scp = s->scp;
 	int ret;
 
-	ret = scp_sensor_enable(scp, s->desc->type, s->desc->period_ns, 0);
+	ret = scp_sensor_enable(scp, s->desc->type, s->period_ns, 0);
 	if (ret)
 		return ret;
 	/*
@@ -1216,7 +1242,7 @@ static int scp_sensor_start(struct scp_sensor *s)
 	 * (accel/gyro/mag), so we do not enable those from here.
 	 */
 	if (s->desc->fusion)
-		scp_sensor_config(scp, s->desc->type, s->desc->period_ns, 0);
+		scp_sensor_config(scp, s->desc->type, s->period_ns, 0);
 	if (s->desc->on_change || s->desc->raw)
 		scp_sensor_flush(scp, s->desc->type);
 	/* put a raw-mode sensor into raw streaming once it is enabled */
@@ -1657,6 +1683,7 @@ static int mt6878_scp_probe(struct platform_device *pdev)
 		s->scp = scp;
 		s->desc = &scp_sensor_table[i];
 		s->gain = s->desc->default_gain;
+		s->period_ns = s->desc->period_ns;
 		spin_lock_init(&s->lock);
 		mutex_init(&s->en_lock);
 
