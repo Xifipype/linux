@@ -8,6 +8,7 @@ obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
 obj-$(CONFIG_MTK_CONNSYS) += mtk-connsys.o
 obj-$(CONFIG_MTK_CONNSYS_GNSS) += mtk-connsys-gnss.o
 obj-$(CONFIG_MTK_CCCI) += mtk-ccci.o
+obj-$(CONFIG_MTK_MDDP) += mtk-mddp.o
 obj-$(CONFIG_MTK_DISP_REFRESH) += mtk-disp-refresh.o
 obj-$(CONFIG_MTK_LPM) += mtk-lpm.o
 obj-$(CONFIG_MTK_APU) += mtk-apu.o

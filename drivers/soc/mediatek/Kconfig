@@ -99,6 +99,19 @@ config MTK_CCCI
 	  SoCs like the MT6878 and to talk to it through the CCIF mailbox.
 	  The modem firmware has to be loaded by the bootloader.
 
+config MTK_MDDP
+	tristate "MediaTek modem access to the WiFi hardware"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  Say yes here to let the modem of SoCs like the MT6878 exchange
+	  packets with the WiFi hardware on its own, as it does for WiFi
+	  calling. This has to be turned on with the module parameter
+	  "enable" too.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-mddp.
+
 config MTK_DISP_REFRESH
 	tristate "MediaTek bootloader command mode panel refresh"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
