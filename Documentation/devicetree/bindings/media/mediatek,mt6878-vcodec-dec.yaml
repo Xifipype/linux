@@ -24,7 +24,25 @@ properties:
     maxItems: 1
 
   clocks:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: The clock of the codec
+      - description: The mux that chooses its rate, only for the encoder
+
+  clock-names:
+    items:
+      - const: venc
+      - const: sel
+
+  operating-points-v2: true
+
+  opp-table:
+    type: object
+
+  dvfsrc-vcore-supply:
+    description:
+      Vcore as the encoder needs it for its clock. Without this supply the
+      clock keeps the rate that it has.
 
   iommus:
     maxItems: 1
@@ -48,6 +66,10 @@ required:
   - power-domains
   - mediatek,larb
   - mediatek,vcp
+
+dependencies:
+  dvfsrc-vcore-supply: [ operating-points-v2 ]
+  operating-points-v2: [ clock-names ]
 
 additionalProperties: false
 
