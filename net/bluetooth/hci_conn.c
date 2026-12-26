@@ -283,8 +283,6 @@ static int hci_enhanced_setup_sync(struct hci_dev *hdev, void *data)
 	struct hci_cp_enhanced_setup_sync_conn cp;
 	const struct sco_param *param;
 
-	kfree(conn_handle);
-
 	if (!hci_conn_valid(hdev, conn))
 		return -ECANCELED;
 
@@ -401,6 +399,24 @@ static int hci_enhanced_setup_sync(struct hci_dev *hdev, void *data)
 	return 0;
 }
 
+static void hci_enhanced_setup_sync_complete(struct hci_dev *hdev, void *data,
+					     int err)
+{
+	struct conn_handle_t *conn_handle = data;
+	struct hci_conn *conn = conn_handle->conn;
+
+	kfree(conn_handle);
+
+	if (!err || err == -ECANCELED)
+		return;
+
+	/* No command was sent, so there will be no event for the connection */
+	hci_dev_lock(hdev);
+	if (hci_conn_valid(hdev, conn))
+		hci_conn_failed(conn, bt_status(err));
+	hci_dev_unlock(hdev);
+}
+
 static bool hci_setup_sync_conn(struct hci_conn *conn, __u16 handle)
 {
 	struct hci_dev *hdev = conn->hdev;
@@ -467,7 +483,8 @@ bool hci_setup_sync(struct hci_conn *conn, __u16 handle)
 		conn_handle->conn = conn;
 		conn_handle->handle = handle;
 		result = hci_cmd_sync_queue(conn->hdev, hci_enhanced_setup_sync,
-					    conn_handle, NULL);
+					    conn_handle,
+					    hci_enhanced_setup_sync_complete);
 		if (result < 0)
 			kfree(conn_handle);
 
