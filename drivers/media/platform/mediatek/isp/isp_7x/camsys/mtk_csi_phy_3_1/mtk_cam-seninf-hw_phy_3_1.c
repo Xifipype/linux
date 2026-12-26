@@ -34,6 +34,10 @@
  */
 #define SENINF_DEFAULT_CLK_HZ	312000000ULL
 
+/* the settle times the vendor driver uses by default, in ns */
+#define SENINF_DPHY_SETTLE_NS	100
+#define SENINF_CPHY_SETTLE_NS	70
+
 /* the HS trail the PHY expects at 1 Mbps, in ns */
 #define SENINF_HS_TRAIL_NS_MBPS	224000
 
@@ -665,16 +669,19 @@ static void csirx_apply_efuse(struct seninf_ctx *ctx)
 		csirx_phy_a_efuse(ctx->reg_ana_csi_rx[ctx->port], efuse, 12);
 }
 
-/* settle in seninf clock cycles: @ns, or the vendor default for 0 */
-static u32 dphy_settle_cycles(u64 clk, u32 ns)
+/*
+ * settle in seninf clock cycles: @ns, or for 0 the vendor default, which
+ * takes six cycles of receiver latency into account
+ */
+static u32 csi_settle_cycles(u64 clk, u32 ns, u32 default_ns)
 {
 	if (ns)
 		return DIV_ROUND_UP_ULL(clk * ns, NSEC_PER_SEC);
 
-	return div_u64(clk, 10000000) - ((clk * 100) % NSEC_PER_SEC ? 5 : 6);
+	return DIV_ROUND_UP_ULL(clk * default_ns, NSEC_PER_SEC) - 6;
 }
 
-static void csirx_dphy_timing(struct seninf_ctx *ctx)
+static void csirx_timing(struct seninf_ctx *ctx)
 {
 	void __iomem *top = ctx->reg_ana_dphy_top[ctx->port];
 	bool custom = ctx->dphy_settle_delay_dt || ctx->settle_delay_ck;
@@ -682,12 +689,20 @@ static void csirx_dphy_timing(struct seninf_ctx *ctx)
 	u32 settle_dt, settle_ck = 0, trail = 0;
 	int i;
 
-	settle_dt = dphy_settle_cycles(clk, custom ?
-					    ctx->dphy_settle_delay_dt : 0);
-	if (custom)
-		settle_ck = dphy_settle_cycles(clk, ctx->settle_delay_ck);
+	if (ctx->is_cphy) {
+		settle_dt = csi_settle_cycles(clk, ctx->cphy_settle_delay_dt,
+					      SENINF_CPHY_SETTLE_NS);
+		settle_ck = settle_dt;
+	} else {
+		settle_dt = csi_settle_cycles(clk, custom ?
+					      ctx->dphy_settle_delay_dt : 0,
+					      SENINF_DPHY_SETTLE_NS);
+		if (custom)
+			settle_ck = csi_settle_cycles(clk, ctx->settle_delay_ck,
+						      SENINF_DPHY_SETTLE_NS);
+	}
 
-	if (ctx->hs_trail_parameter) {
+	if (ctx->hs_trail_parameter && !ctx->is_cphy) {
 		u64 mbps = div_u64(csi_lane_rate(ctx), 1000000);
 		u32 ns = mbps ? div64_u64(SENINF_HS_TRAIL_NS_MBPS, mbps) : 0;
 
@@ -711,6 +726,13 @@ static void csirx_dphy_timing(struct seninf_ctx *ctx)
 	for (i = 0; i < 4; i++)
 		seninf_rmw(top, DPHY_RX_DATA_LANE_HS_PARAMETER(i),
 			   RG_DPHY_RX_LD_HS_TRAIL_EN, !!trail);
+
+	if (ctx->is_cphy) {
+		for (i = 0; i < 2; i++)
+			seninf_clr(top, DPHY_RX_CLOCK_LANE_HS_PARAMETER(i),
+				   RG_DPHY_RX_HS_SETTLE_SEL);
+		return;
+	}
 
 	seninf_set(top, DPHY_RX_DESKEW_CTRL, BIT(8));
 	for (i = 0; i < 4; i++)
@@ -1247,7 +1269,7 @@ int mtk_cam_seninf_set_csi_mipi(struct seninf_ctx *ctx)
 	if (ctx->is_4d1c)
 		csirx_phy_a_init(ctx->reg_ana_csi_rx[ctx->port_b]);
 	csirx_apply_efuse(ctx);
-	csirx_dphy_timing(ctx);
+	csirx_timing(ctx);
 	seninf_set(ctx->reg_ana_cphy_top[ctx->port], CPHY_RX_DETECT_CTRL_POST,
 		   BIT(4));
 	csirx_mac_top_setting(ctx);
