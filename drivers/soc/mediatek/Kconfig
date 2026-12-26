@@ -93,6 +93,7 @@ config MTK_CCCI
 	tristate "MediaTek modem control and communication (CCCI)"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on HAVE_ARM_SMCCC && OF
+	depends on MTK_MDDP || !MTK_MDDP
 	depends on WWAN
 	help
 	  Say yes here to boot the integrated cellular modem of MediaTek

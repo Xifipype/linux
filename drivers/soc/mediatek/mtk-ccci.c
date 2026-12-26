@@ -41,6 +41,7 @@
 #include <linux/random.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
+#include <linux/soc/mediatek/mtk-mddp.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
@@ -620,6 +621,7 @@ struct mtk_ccci {
 	u16 rx_seq[CCCI_MAX_CH];
 
 	struct ccci_port ports[ARRAY_SIZE(ccci_port_cfg)];
+	struct mtk_mddp_modem mddp;
 };
 
 static void ccci_set_state(struct mtk_ccci *ccci, enum md_state state)
@@ -630,6 +632,7 @@ static void ccci_set_state(struct mtk_ccci *ccci, enum md_state state)
 	wake_up_all(&ccci->state_wq);
 	/* the WWAN AT port only exists while the modem answers */
 	schedule_work(&ccci->wwan_work);
+	mtk_mddp_modem_ready(state == MD_STATE_READY);
 }
 
 static unsigned long ccci_smc(unsigned long req, unsigned long sub,
@@ -1394,6 +1397,10 @@ static void ccci_dispatch(struct mtk_ccci *ccci, struct sk_buff *skb)
 	case CCCI_SYSTEM_RX:
 		ccci_handle_system(ccci, hdr);
 		break;
+	case MTK_MDDP_CCCI_RX:
+		skb_pull(skb, sizeof(*hdr));
+		mtk_mddp_modem_rx(skb);
+		return;
 	default:
 		port = ccci_port_by_rx(ccci, ch);
 		if (!port) {
@@ -1663,6 +1670,20 @@ static int ccci_port_mmap(struct file *file, struct vm_area_struct *vma)
 			       PHYS_PFN(ccci->nc_smem_phys +
 					ccci->smem[id].ap_offset),
 			       size, vma->vm_page_prot);
+}
+
+static int ccci_mddp_send(void *priv, const void *data, u32 len)
+{
+	struct mtk_ccci *ccci = priv;
+	struct ccci_header hdr = {
+		.data[1] = cpu_to_le32(sizeof(hdr) + len),
+		.channel = cpu_to_le16(MTK_MDDP_CCCI_TX),
+	};
+
+	if (ccci->state != MD_STATE_READY)
+		return -ENODEV;
+
+	return ccci_send(ccci, 1, &hdr, data, len, true);
 }
 
 /* the primary AT channel, exported as a WWAN AT port */
@@ -2977,6 +2998,13 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to set up the network interfaces\n");
 	}
 
+	ccci->mddp.send = ccci_mddp_send;
+	ccci->mddp.smem = ccci_smem_vaddr(ccci, SMEM_RAW_USB);
+	ccci->mddp.smem_size = ccci->smem[SMEM_RAW_USB].size;
+	ccci->mddp.priv = ccci;
+	if (mtk_mddp_modem_register(&ccci->mddp))
+		dev_warn(dev, "no memory for the access of the modem to WiFi\n");
+
 	return 0;
 }
 
@@ -2990,6 +3018,7 @@ static void mtk_ccci_remove(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(ccci->ports); i++)
 		skb_queue_purge(&ccci->ports[i].rx_list);
 	cancel_work_sync(&ccci->rx_work);
+	mtk_mddp_modem_unregister();
 	ccci_net_exit(ccci);
 }
 
