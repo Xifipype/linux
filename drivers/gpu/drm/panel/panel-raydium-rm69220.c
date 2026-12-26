@@ -561,6 +561,8 @@ static int rm69220_probe(struct mipi_dsi_device *dsi)
 		.type = BACKLIGHT_RAW,
 		.max_brightness = RM69220_MAX_BRIGHTNESS,
 		.brightness = 1023,
+		/* Close to a gamma of 2.2: 1471 is 111 nits */
+		.scale = BACKLIGHT_SCALE_NON_LINEAR,
 	};
 	struct device *dev = &dsi->dev;
 	struct rm69220 *ctx;

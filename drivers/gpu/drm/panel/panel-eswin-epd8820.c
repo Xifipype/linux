@@ -24,7 +24,11 @@
 
 #include <video/mipi_display.h>
 
-#define EPD8820_MAX_BRIGHTNESS	4095
+/*
+ * 750 nits. The panel takes levels up to 4095, but the ones above this are
+ * meant for a short time in sunlight, and the last one for small highlights.
+ */
+#define EPD8820_MAX_BRIGHTNESS	3442
 #define EPD8820_MIN_IDLE_BRIGHTNESS 1397
 
 #define EPD8820_RATE		0x86
@@ -469,6 +473,8 @@ static int epd8820_probe(struct mipi_dsi_device *dsi)
 		.type = BACKLIGHT_RAW,
 		.max_brightness = EPD8820_MAX_BRIGHTNESS,
 		.brightness = 1023,
+		/* Close to a gamma of 2.2: 1471 is 111 nits */
+		.scale = BACKLIGHT_SCALE_NON_LINEAR,
 	};
 	struct device *dev = &dsi->dev;
 	struct epd8820 *ctx;
