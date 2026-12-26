@@ -1105,12 +1105,12 @@
 		regulators {
 			ldo_dvdd_front: ldo1 {
 				regulator-name = "cam-dvdd-front";
-				regulator-min-microvolt = <1000000>;
+				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <1200000>;
 			};
 			ldo_dvdd_uw: ldo2 {
 				regulator-name = "cam-dvdd-uw";
-				regulator-min-microvolt = <1000000>;
+				regulator-min-microvolt = <1230000>;
 				regulator-max-microvolt = <1230000>;
 			};
 			ldo_avdd_front: ldo3 {
@@ -1404,12 +1404,12 @@
 		regulators {
 			ldo_dvdd_m: ldo1 {
 				regulator-name = "cam-dvdd-main";
-				regulator-min-microvolt = <1000000>;
-				regulator-max-microvolt = <1200000>;
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1050000>;
 			};
 			ldo_dvdd_tele: ldo2 {
 				regulator-name = "cam-dvdd-tele";
-				regulator-min-microvolt = <1000000>;
+				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <1200000>;
 			};
 			ldo_avdd_m: ldo3 {
