@@ -849,11 +849,19 @@ static int scp_write_raw(struct iio_dev *indio,
 {
 	struct scp_sensor *s = iio_to_sensor(indio);
 
-	/* the other sensors change slowly */
-	if (mask != IIO_CHAN_INFO_SAMP_FREQ ||
-	    (s->desc->type != SCP_SENSOR_TYPE_ACCEL &&
-	     s->desc->type != SCP_SENSOR_TYPE_GYRO))
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
 		return -EINVAL;
+	switch (s->desc->type) {
+	case SCP_SENSOR_TYPE_ACCEL:
+	case SCP_SENSOR_TYPE_GYRO:
+	case SCP_SENSOR_TYPE_MAGN:
+	case SCP_SENSOR_TYPE_UNCAL_ACCEL:
+	case SCP_SENSOR_TYPE_UNCAL_GYRO:
+	case SCP_SENSOR_TYPE_UNCAL_MAGN:
+		break;
+	default:	/* the other sensors change slowly */
+		return -EINVAL;
+	}
 	if (val < 1 || val > SCP_SENSOR_MAX_FREQ || val2)
 		return -EINVAL;
 
