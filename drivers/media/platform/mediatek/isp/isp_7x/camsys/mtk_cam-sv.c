@@ -28,6 +28,7 @@
 #include <media/media-device.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mc.h>
 #include <media/v4l2-subdev.h>
@@ -512,6 +513,7 @@ static irqreturn_t camsv_irq_sof(int irq, void *data)
 {
 	struct mtk_camsv *sv = data;
 	struct mtk_camsv_buffer *next;
+	struct v4l2_event event = { .type = V4L2_EVENT_FRAME_SYNC };
 	u32 status;
 
 	status = readl(sv->base + CAMSV_SOF_STATUS);
@@ -521,6 +523,9 @@ static irqreturn_t camsv_irq_sof(int irq, void *data)
 	spin_lock(&sv->buf_lock);
 	if (!sv->streaming)
 		goto out;
+
+	event.u.frame_sync.frame_sequence = sv->sequence;
+	v4l2_subdev_notify_event(sv->seninf, &event);
 
 	/* the phase detection lines are not worth waiting any longer */
 	if (sv->active && sv->done & BIT(CAMSV_TAG_IDX)) {
@@ -576,7 +581,9 @@ static irqreturn_t camsv_irq_done(int irq, void *data)
 			buf->vbb.sequence = sv->sequence;
 			buf->vbb.field = V4L2_FIELD_NONE;
 		}
-		sv->sequence++;
+		/* the first buffer has number 0 */
+		if (buf || sv->sequence)
+			sv->sequence++;
 	}
 	if (status & DONE_ST_GROUP(1)) {
 		sv->done |= BIT(CAMSV_TAG_PD);

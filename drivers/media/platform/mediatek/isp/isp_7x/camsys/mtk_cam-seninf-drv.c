@@ -305,6 +305,9 @@ static int seninf_subscribe_event(struct v4l2_subdev *sd,
 	switch (sub->type) {
 	case V4L2_EVENT_CTRL:
 		return v4l2_ctrl_subdev_subscribe_event(sd, fh, sub);
+	case V4L2_EVENT_FRAME_SYNC:
+		/* sent by camsv, which gets the interrupt */
+		return v4l2_event_subscribe(fh, sub, 0, NULL);
 	default:
 		return -EINVAL;
 	}
