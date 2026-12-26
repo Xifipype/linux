@@ -395,7 +395,7 @@ struct scp_sensor {
 	struct mutex en_lock;		/* guards users/enable transitions */
 	s64 period_ns;			/* set while there are no users */
 	unsigned int users;		/* on-demand enable refcount */
-	bool ev_on;			/* event delivery armed (event sensors) */
+	bool ev_on;			/* event delivery armed (event sensors, proximity) */
 };
 
 static struct scp_sensor *iio_to_sensor(struct iio_dev *indio)
@@ -405,6 +405,9 @@ static struct scp_sensor *iio_to_sensor(struct iio_dev *indio)
 
 static int scp_sensor_get(struct scp_sensor *s);
 static void scp_sensor_put(struct scp_sensor *s);
+static int scp_sensor_enable(struct mt6878_scp *scp, u8 type,
+			     s64 delay_ns, s64 latency_ns);
+static void scp_sensor_disable(struct mt6878_scp *scp, u8 type);
 
 /* A modified X/Y/Z tri(IIO_ACCEL/ANGL_VEL/MAGN) or a single-value channel. */
 #define SCP_AXIS_CHAN(_type, _mod, _idx) {			\
@@ -489,9 +492,18 @@ static const struct iio_chan_spec_ext_info scp_prox_ext_info[] = {
 	{ }
 };
 
+/* rising: something covers the sensor, falling: it is free again */
+static const struct iio_event_spec scp_prox_event = {
+	.type = IIO_EV_TYPE_THRESH,
+	.dir = IIO_EV_DIR_EITHER,
+	.mask_separate = BIT(IIO_EV_INFO_ENABLE),
+};
+
 static const struct iio_chan_spec scp_prox_channels[] = {
 	{
 		.type = IIO_PROXIMITY,
+		.event_spec = &scp_prox_event,
+		.num_event_specs = 1,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SAMP_FREQ),
 		.ext_info = scp_prox_ext_info,
@@ -691,7 +703,8 @@ static const struct iio_chan_spec scp_wake_channels[] = {
  * near/far decision as a distance (0 or 5 cm), which inverts the IIO
  * convention that a higher reading means closer. Its raw sample is the
  * photodiode count (about 400 uncovered, rising past 1000 when covered),
- * which is what in_proximity_raw is meant to carry, so serve only that.
+ * which is what in_proximity_raw is meant to carry, so serve only that. The
+ * decision only comes when it changes, and is served as an event.
  */
 #define SCP_SENSOR_PROX(_t, _name, _ch) {			\
 	.type = _t, .name = _name, .channels = _ch,		\
@@ -871,6 +884,19 @@ static int scp_write_event_config(struct iio_dev *indio,
 
 	if (state == s->ev_on)
 		return 0;
+	if (s->desc->raw_only) {
+		/* The readers turn the raw samples on and off on top of this */
+		mutex_lock(&s->en_lock);
+		ret = 0;
+		if (state && !s->users)
+			ret = scp_sensor_enable(s->scp, s->desc->type, s->period_ns, 0);
+		else if (!state && !s->users)
+			scp_sensor_disable(s->scp, s->desc->type);
+		if (!ret)
+			s->ev_on = state;
+		mutex_unlock(&s->en_lock);
+		return ret;
+	}
 	if (state) {
 		ret = scp_sensor_get(s);
 		if (ret)
@@ -1237,6 +1263,9 @@ static int scp_sensor_start(struct scp_sensor *s)
 	struct mt6878_scp *scp = s->scp;
 	int ret;
 
+	/* on already for the event of the proximity sensor, but without raw samples */
+	if (s->desc->raw_only && s->ev_on)
+		return scp_sensor_rawdata(scp, s->desc->type, true);
 	ret = scp_sensor_enable(scp, s->desc->type, s->period_ns, 0);
 	if (ret)
 		return ret;
@@ -1265,7 +1294,9 @@ static void scp_sensor_stop(struct scp_sensor *s)
 	/* stop a fused sensor's pipeline first; DISABLE alone won't */
 	if (s->desc->fusion)
 		scp_sensor_config(s->scp, s->desc->type, 0, 0);
-	scp_sensor_disable(s->scp, s->desc->type);
+	/* the event of the proximity sensor needs it without the raw samples */
+	if (s->desc->event || !s->ev_on)
+		scp_sensor_disable(s->scp, s->desc->type);
 	spin_lock_irqsave(&s->lock, flags);
 	s->valid = false;	/* cached sample is stale once stopped */
 	spin_unlock_irqrestore(&s->lock, flags);
@@ -1339,6 +1370,20 @@ static void scp_drain_data_work(struct work_struct *work)
 		s = scp_find_sensor(scp, rec.sensor_type);
 		if (!s)
 			continue;
+
+		if (s->desc->raw_only && s->ev_on &&
+		    rec.action == SCP_SENSOR_ACTION_DATA) {
+			/* near is 0 cm, far is 5 cm */
+			enum iio_event_direction dir = rec.value[0] ?
+				IIO_EV_DIR_FALLING : IIO_EV_DIR_RISING;
+
+			iio_push_event(s->indio,
+				       IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 0,
+							    IIO_EV_TYPE_THRESH,
+							    dir),
+				       rec.timestamp);
+			continue;
+		}
 
 		/*
 		 * Processed samples arrive as DATA_ACTION (action 0). A raw-mode
@@ -1744,7 +1789,7 @@ static void mt6878_scp_remove(struct platform_device *pdev)
 
 	if (atomic_read(&scp->sensor_ready))
 		for (i = 0; i < SCP_NR_SENSORS; i++)
-			if (scp->sensors[i].users)
+			if (scp->sensors[i].users || scp->sensors[i].ev_on)
 				scp_sensor_disable(scp,
 						   scp->sensors[i].desc->type);
 	cancel_work_sync(&scp->sensor_init);
@@ -1762,7 +1807,7 @@ static void mt6878_scp_remove(struct platform_device *pdev)
  * SPM, which then wakes the whole system: stop them for the system sleep and
  * start them again afterwards. The users keep their references, so this is
  * invisible to them. Event sensors only report what they are armed for. They
- * go on, and wake the system.
+ * go on, and wake the system, as does the proximity sensor if its event is on.
  */
 static int mt6878_scp_suspend(struct device *dev)
 {
@@ -1777,9 +1822,9 @@ static int mt6878_scp_suspend(struct device *dev)
 		struct scp_sensor *s = &scp->sensors[i];
 
 		mutex_lock(&s->en_lock);
-		if (s->users && s->desc->event)
+		if (s->ev_on)
 			armed = true;
-		else if (s->users)
+		if (s->users && !s->desc->event)
 			scp_sensor_stop(s);
 		mutex_unlock(&s->en_lock);
 	}
