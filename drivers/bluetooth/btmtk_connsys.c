@@ -36,6 +36,8 @@
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
+#include "btmtk_sco.h"
+
 /*
  * Two register windows. Most of the bring-up touches the conn_infra register
  * space at 0x18000000; a handful of BGF "D-die" registers live in a separate
@@ -201,6 +203,7 @@ struct btmtk_connsys {
 	u32 h2c_off, c2h_off;
 
 	struct hci_dev *hdev;
+	struct btmtk_sco *sco;		/* NULL without its resources */
 	struct mutex tx_lock;		/* serializes H2C pushes */
 
 	/* Runtime power save (PSM): the chip is "driver-owned" (awake) while
@@ -1024,6 +1027,34 @@ static int btmtk_hci_close(struct hci_dev *hdev)
 	return 0;
 }
 
+/* The chip stays awake as long as it has audio to exchange */
+static void btmtk_hci_notify(struct hci_dev *hdev, unsigned int evt)
+{
+	struct btmtk_connsys *bt = hci_get_drvdata(hdev);
+	int ret;
+
+	switch (evt) {
+	case HCI_NOTIFY_ENABLE_SCO_CVSD:
+	case HCI_NOTIFY_ENABLE_SCO_TRANSP:
+		ret = btmtk_psm_get(bt);
+		if (ret)
+			break;
+		ret = btmtk_sco_start(bt->sco, hdev,
+				      evt == HCI_NOTIFY_ENABLE_SCO_TRANSP);
+		if (ret)
+			btmtk_psm_put(bt);
+		break;
+	case HCI_NOTIFY_DISABLE_SCO:
+		if (btmtk_sco_stop(bt->sco, hdev))
+			btmtk_psm_put(bt);
+		return;
+	default:
+		return;
+	}
+	if (ret)
+		dev_warn(bt->dev, "no SCO audio: %d\n", ret);
+}
+
 static int btmtk_hci_flush(struct hci_dev *hdev)
 {
 	return 0;
@@ -1075,6 +1106,16 @@ static int btmtk_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 	struct btmtk_connsys *bt = hci_get_drvdata(hdev);
 	int ret;
 
+	/* the firmware discards SCO packets on the HCI */
+	if (hci_skb_pkt_type(skb) == H4_SCO) {
+		if (!btmtk_sco_send(bt->sco, skb))
+			goto sent;
+		/* late for its connection, not worth a message */
+		hdev->stat.err_tx++;
+		kfree_skb(skb);
+		return 0;
+	}
+
 	ret = btmtk_psm_get(bt);
 	if (ret) {
 		hdev->stat.err_tx++;
@@ -1088,6 +1129,7 @@ static int btmtk_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 		return ret;
 	}
 
+sent:
 	hdev->stat.byte_tx += skb->len;
 	switch (hci_skb_pkt_type(skb)) {
 	case H4_CMD:
@@ -1185,6 +1227,12 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 		goto err_power_off;
 	}
 
+	bt->sco = btmtk_sco_init(pdev);
+	if (IS_ERR(bt->sco)) {
+		ret = PTR_ERR(bt->sco);
+		goto err_power_off;
+	}
+
 	bt->hdev = hci_alloc_dev();
 	if (!bt->hdev) {
 		ret = -ENOMEM;
@@ -1200,6 +1248,7 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 	bt->hdev->flush = btmtk_hci_flush;
 	bt->hdev->setup = btmtk_hci_setup;
 	bt->hdev->send = btmtk_hci_send;
+	bt->hdev->notify = btmtk_hci_notify;
 	bt->hdev->set_bdaddr = btmtk_hci_set_bdaddr;
 	hci_set_quirk(bt->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
 	/* The firmware has no valid address of its own; take it from the
@@ -1212,6 +1261,8 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 	hci_set_quirk(bt->hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
 	/* The chip keeps the connections while the system sleeps and wakes it. */
 	hci_set_quirk(bt->hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+	if (bt->sco)
+		hci_set_quirk(bt->hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
 
 	ret = hci_register_dev(bt->hdev);
 	if (ret) {
