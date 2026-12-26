@@ -49,6 +49,15 @@
 		enable-active-high;
 	};
 
+	cam_tele_avdd: regulator-cam-tele-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_tele_avdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 129 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
 	chosen {
 		bootargs = "clk_ignore_unused console=tty0 console=ttyS0,921600 loglevel=4 printk.devkmsg=on cma=256M";
 		stdout-path = "serial0:921600n8";
@@ -674,6 +683,34 @@
 		pins-mclk {
 			pinmux = <(MTK_PIN_NO(96) | 1)>;
 			drive-strength = <4>;
+		};
+	};
+
+	cam_uw_mclk_pins: cam-uw-mclk-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO94__FUNC_CMMCLK2>;
+			drive-strength = <4>;
+		};
+	};
+
+	cam_tele_mclk_pins: cam-tele-mclk-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO95__FUNC_CMMCLK3>;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c7_pins_default: i2c7-default-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO139__FUNC_SCL7>,
+				 <PINMUX_GPIO140__FUNC_SDA7>;
+		};
+	};
+
+	i2c9_pins_default: i2c9-default-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO143__FUNC_SCL9>,
+				 <PINMUX_GPIO144__FUNC_SDA9>;
 		};
 	};
 
@@ -1350,6 +1387,8 @@
  * Cameras:
  * - Main 50MP S5KGN9 (C-PHY, 3 trios) on I2C8 @ 0x2d -> seninf_csi1
  * - Front 16MP GC16B3 (D-PHY, 4 lanes) on I2C4 @ 0x10 -> seninf_csi0
+ * - Ultrawide 8MP GC08A8 (D-PHY, 4 lanes) on I2C7 @ 0x31 -> seninf_csi2
+ * - Telephoto 50MP OV50D40 (D-PHY, 4 lanes) on I2C9 @ 0x36 -> seninf_csi3
  */
 &i2c11 {
 	#address-cells = <1>;
@@ -1393,6 +1432,12 @@
 	clock-frequency = <1000000>;
 	status = "okay";
 
+	cam_main_focus: lens@c {
+		compatible = "mediatek,pd9302a";
+		reg = <0x0c>;
+		vdd-supply = <&ldo_afvdd_m_tele>;
+	};
+
 	camera@2d {
 		compatible = "samsung,s5kgn9";
 		reg = <0x2d>;
@@ -1406,6 +1451,7 @@
 		dvdd-supply = <&ldo_dvdd_m>;
 		dovdd-supply = <&camera_common_dovdd>;
 		afvdd-supply = <&ldo_afvdd_m_tele>;
+		lens-focus = <&cam_main_focus>;
 		orientation = <1>;
 		rotation = <90>;
 
@@ -1451,6 +1497,80 @@
 	};
 };
 
+&i2c7 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <1000000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c7_pins_default>;
+	status = "okay";
+
+	camera@31 {
+		compatible = "galaxycore,gc08a8";
+		reg = <0x31>;
+		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UVPLL192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_uw_mclk_pins>;
+		reset-gpios = <&pio 26 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&ldo_avdd_uw>;
+		dovdd-supply = <&camera_common_dovdd>;
+		dvdd-supply = <&ldo_dvdd_uw>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			cam_uw_out: endpoint {
+				remote-endpoint = <&seninf_csi2_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <336000000>;
+			};
+		};
+	};
+};
+
+&i2c9 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <1000000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c9_pins_default>;
+	status = "okay";
+
+	cam_tele_focus: lens@c {
+		compatible = "mediatek,cn3968";
+		reg = <0x0c>;
+		vdd-supply = <&ldo_afvdd_m_tele>;
+	};
+
+	camera@36 {
+		compatible = "ovti,ov50d40";
+		reg = <0x36>;
+		clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UVPLL192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_tele_mclk_pins>;
+		reset-gpios = <&pio 27 GPIO_ACTIVE_LOW>;
+		afvdd-supply = <&ldo_afvdd_m_tele>;
+		avdd-supply = <&cam_tele_avdd>;
+		dovdd-supply = <&camera_common_dovdd>;
+		dvdd-supply = <&ldo_dvdd_tele>;
+		lens-focus = <&cam_tele_focus>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			cam_tele_out: endpoint {
+				remote-endpoint = <&seninf_csi3_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <951000000 675000000>;
+			};
+		};
+	};
+};
+
 &seninf {
 	status = "okay";
 
@@ -1481,9 +1601,40 @@
 			};
 		};
 	};
+
+	seninf_csi2: csi-port-2 {
+		compatible = "mediatek,mt6878-seninf";
+		csi-port = "2";
+		hs-trail-parameter = <85>;
+		nvmem-cells = <&csi_efuse2>;
+		nvmem-cell-names = "csi-efuse";
+
+		port {
+			seninf_csi2_in: endpoint {
+				remote-endpoint = <&cam_uw_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
+
+	seninf_csi3: csi-port-3 {
+		compatible = "mediatek,mt6878-seninf";
+		csi-port = "3";
+		hs-trail-parameter = <98>;
+		nvmem-cells = <&csi_efuse3>;
+		nvmem-cell-names = "csi-efuse";
+
+		port {
+			seninf_csi3_in: endpoint {
+				remote-endpoint = <&cam_tele_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
 };
 
 &camsv4 {
-	mediatek,seninf = <&seninf_csi0>, <&seninf_csi1>;
+	mediatek,seninf = <&seninf_csi0>, <&seninf_csi1>,
+			  <&seninf_csi2>, <&seninf_csi3>;
 	status = "okay";
 };
