@@ -1793,8 +1793,8 @@ static int clk_mt6878_topck_probe(struct platform_device *pdev)
 	 * instead; do it here, before anything has a reference on the mux.
 	 */
 	clk_data = platform_get_drvdata(pdev);
-	clk_hw_set_parent(clk_data->hws[CLK_TOP_I2C_SEL],
-			  clk_data->hws[CLK_TOP_MAINPLL_D4_D4]);
+	clk_set_parent(clk_data->hws[CLK_TOP_I2C_SEL]->clk,
+		       clk_data->hws[CLK_TOP_MAINPLL_D4_D4]->clk);
 
 	return 0;
 }
