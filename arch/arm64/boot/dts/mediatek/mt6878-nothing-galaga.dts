@@ -1445,7 +1445,7 @@
 			gc16b3_out: endpoint {
 				remote-endpoint = <&seninf_csi0_in>;
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <350400000>;
+				link-frequencies = /bits/ 64 <350400000 724800000>;
 			};
 		};
 	};
