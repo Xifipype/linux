@@ -13,6 +13,7 @@
 #include <linux/etherdevice.h>
 
 #include "mt7921.h"
+#include "../mt76_connac2_mac.h"
 #include "mcu.h"
 #include "soc.h"
 #include "soc_mcu.h"
@@ -366,14 +367,12 @@ static int mt7921_soc_pm_bss(struct mt792x_dev *dev, struct ieee80211_vif *vif,
  * interface itself, but not reliably: broadcast ARP requests of hosts that
  * do not know the address yet may go unanswered. It is enabled only once the
  * connection is settled and has an IPv4 address, as DHCP replies may be
- * broadcast.
+ * broadcast. While the system sleeps it is always used.
  */
 static unsigned int ps_mdtim;
 module_param(ps_mdtim, uint, 0644);
 MODULE_PARM_DESC(ps_mdtim,
 		 "Low power mode in power save, listen to every n-th DTIM (0: off)");
-
-#define MT7921_SOC_LP_DELAY	(30 * HZ)
 
 static void mt7921_soc_lp_update(struct mt792x_dev *dev, u8 bss_idx)
 {
@@ -389,9 +388,10 @@ static void mt7921_soc_lp_update(struct mt792x_dev *dev, u8 bss_idx)
 	};
 	bool lp;
 
-	lp = ps_mdtim && sbss->connected && !sbss->ap && sbss->ps &&
-	     sbss->has_ip &&
-	     time_after_eq(jiffies, sbss->connected_at + MT7921_SOC_LP_DELAY);
+	lp = sbss->connected && !sbss->ap && sbss->ps && sbss->has_ip &&
+	     (mt7921_soc_dev(dev)->suspended ||
+	      (ps_mdtim && time_after_eq(jiffies, sbss->connected_at +
+						  MT7921_SOC_LP_DELAY)));
 	if (lp == sbss->lp)
 		return;
 
@@ -861,6 +861,45 @@ static void mt7921_soc_fill_sta(struct mt792x_dev *dev, struct mt7921_legacy_sta
 			  0, 110) * 2;
 }
 
+/*
+ * Tell the modem how to send to the access point, for WiFi calling: the TX
+ * descriptor that goes in front of each of its Ethernet frames, as best
+ * effort until it fills in the TID.
+ *
+ * ponytail: no A-MSDU, which only matters for more than speech and messages.
+ * It would take the event about the block ack session to set it.
+ */
+static void mt7921_soc_mddp_sta(struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+				struct mt76_wcid *wcid)
+{
+	struct mt76_vif_link *mvif = &((struct mt792x_vif *)vif->drv_priv)->bss_conf.mt76;
+	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+	struct mtk_mddp_sta msg = {
+		.wlan_idx = wcid->idx,
+		.bss_idx = mvif->idx,
+		.wmm_set = mvif->wmm_idx,
+	};
+	u8 qid = mvif->wmm_idx * MT76_CONNAC_MAX_WMM_SETS +
+		 mt76_connac_lmac_mapping(IEEE80211_AC_BE);
+	bool privacy = vif->bss_conf.bss &&
+		       (vif->bss_conf.bss->capability & WLAN_CAPABILITY_PRIVACY);
+
+	if (!wdev || !wdev->netdev)
+		return;
+
+	strscpy(msg.ifname, wdev->netdev->name);
+	ether_addr_copy(msg.addr, sta->addr);
+	ether_addr_copy(msg.local_addr, vif->addr);
+	msg.txd[0] = cpu_to_le32(FIELD_PREP(MT_TXD0_ETH_TYPE_OFFSET, 10) |
+				 FIELD_PREP(MT_TXD0_Q_IDX, qid));
+	msg.txd[1] = cpu_to_le32(MT_TXD1_LONG_FORMAT | MT_TXD1_ETH_802_3 | MT_TXD1_VTA |
+				 FIELD_PREP(MT_TXD1_WLAN_IDX, wcid->idx) |
+				 FIELD_PREP(MT_TXD1_OWN_MAC, mvif->omac_idx));
+	msg.txd[3] = cpu_to_le32(FIELD_PREP(MT_TXD3_REM_TX_COUNT, 30) |
+				 (privacy ? MT_TXD3_PROTECT_FRAME : 0));
+	mtk_mddp_wifi_sta_add(&msg);
+}
+
 /* UNI STA_REC_UPDATE: UPDATE/REMOVE_STA_RECORD or ADD_REMOVE_KEY */
 static int mt7921_soc_sta_rec(struct mt792x_dev *dev, struct sk_buff *skb)
 {
@@ -929,6 +968,8 @@ static int mt7921_soc_sta_rec(struct mt792x_dev *dev, struct sk_buff *skb)
 		goto out;
 
 	if (basic->conn_state == CONN_STATE_DISCONNECT) {
+		if (mt7921_soc_dev(dev)->mddp)
+			mtk_mddp_wifi_sta_remove(wlan_idx);
 		ret = mt7921_soc_remove_sta(dev, 0, wlan_idx, mvif->bss_conf.mt76.idx);
 		goto out;
 	}
@@ -939,8 +980,11 @@ static int mt7921_soc_sta_rec(struct mt792x_dev *dev, struct sk_buff *skb)
 				     &req, sizeof(req));
 
 	/* The firmware tracks the AP for power save once it is associated */
-	if (!ret && req.sta_state == LEGACY_STA_STATE_3 && vif->type == NL80211_IFTYPE_STATION)
+	if (!ret && req.sta_state == LEGACY_STA_STATE_3 && vif->type == NL80211_IFTYPE_STATION) {
+		if (mt7921_soc_dev(dev)->mddp)
+			mt7921_soc_mddp_sta(vif, sta, wcid);
 		ret = mt7921_soc_pm_bss(dev, vif, true);
+	}
 out:
 	rcu_read_unlock();
 
@@ -1299,6 +1343,37 @@ int mt7921_soc_set_multicast(struct mt792x_dev *dev, struct mt7921_soc_mc_list *
 
 	return mt7921_soc_legacy_send(dev, MCU_CE_CMD_LEGACY_SET_RX_FILTER,
 				      filter, sizeof(filter));
+}
+
+/*
+ * Low power mode for the time the system sleeps. Every frame passed on wakes
+ * the system then, so of the multicast groups only those that keep IPv6
+ * working are left: router advertisements and neighbour solicitations.
+ */
+void mt7921_soc_set_suspend(struct mt792x_dev *dev, bool suspend)
+{
+	static const u8 all_nodes[ETH_ALEN] = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
+	static const u8 solicited[] = { 0x33, 0x33, 0xff };
+	struct mt7921_soc_dev *sdev = mt7921_soc_dev(dev);
+	struct mt7921_soc_mc_list *mc = sdev->mc, *sleep = NULL;
+	int i;
+
+	if (suspend && mc && !mc->all)
+		sleep = kzalloc(struct_size(sleep, addr, mc->count + 1), GFP_KERNEL);
+	if (sleep) {
+		memcpy(sleep->addr[sleep->count++], all_nodes, ETH_ALEN);
+		for (i = 0; i < mc->count; i++)
+			if (!memcmp(mc->addr[i], solicited, sizeof(solicited)))
+				memcpy(sleep->addr[sleep->count++], mc->addr[i], ETH_ALEN);
+		mc = sleep;
+	}
+
+	mt7921_soc_set_multicast(dev, mc);
+	kfree(sleep);
+
+	sdev->suspended = suspend;
+	for (i = 0; i < ARRAY_SIZE(sdev->bss); i++)
+		mt7921_soc_lp_update(dev, i);
 }
 
 /* Returns true if the event has been consumed */

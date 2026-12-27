@@ -19,6 +19,7 @@ config MT7921_SOC
 	select MT7921_COMMON
 	depends on MAC80211
 	depends on MTK_CONNSYS
+	depends on MTK_MDDP || !MTK_MDDP
 	help
 	  This adds support for the 802.11ax 2x2:2SS WiFi integrated in the
 	  connectivity subsystem of MediaTek SoCs like the MT6878.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MediaTek MT6878 ALSA SoC AFE -- ETDM_OUT4 / I2S4 DAI (external speaker I2S)
+ * MediaTek MT6878 ALSA SoC AFE -- ETDM_OUT4/IN4, I2S4 DAIs (external speaker I2S)
  *
  * Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
  *
@@ -9,6 +9,9 @@
  * driven from the APLL2-fed i2sin1 master-clock divider) and routes a downlink
  * memif (DL1) into it through the connection matrix. The rt5512 codec and the
  * aw87xxx boost amps on the far side of the bus are brought up separately.
+ *
+ * ETDM_IN4 receives what the amplifier sends back, the current through the
+ * speaker. VUL1 records it, optionally next to the samples that DL1 plays.
  *
  * Register values and the enable sequence are reverse engineered from the
  * MT8196-generation sibling (sound/soc/mediatek/mt8196/mt8196-dai-i2s.c,
@@ -188,11 +191,31 @@ static const struct snd_kcontrol_new mtk_i2sout4_ch2_mix[] = {
 				    I_PCM_1_CAP_CH1, 1, 0),
 };
 
+/* route the sense signal into VUL1, or what is played on its second channel */
+static const struct snd_kcontrol_new mtk_vul1_ch1_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("I2SIN4_CH1", AFE_CONN_VUL1_CH1_I2SIN4,
+				    I_I2SIN4_CH1, 1, 0),
+};
+
+static const struct snd_kcontrol_new mtk_vul1_ch2_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("I2SIN4_CH2", AFE_CONN_VUL1_CH2_I2SIN4,
+				    I_I2SIN4_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN_VUL1_CH2_DL,
+				    I_DL1_CH2, 1, 0),
+};
+
 static const struct snd_soc_dapm_widget mtk_dai_i2sout4_widgets[] = {
 	SND_SOC_DAPM_MIXER("I2SOUT4_CH1", SND_SOC_NOPM, 0, 0,
 			   mtk_i2sout4_ch1_mix, ARRAY_SIZE(mtk_i2sout4_ch1_mix)),
 	SND_SOC_DAPM_MIXER("I2SOUT4_CH2", SND_SOC_NOPM, 0, 0,
 			   mtk_i2sout4_ch2_mix, ARRAY_SIZE(mtk_i2sout4_ch2_mix)),
+	SND_SOC_DAPM_MIXER("VUL1_CH1", SND_SOC_NOPM, 0, 0,
+			   mtk_vul1_ch1_mix, ARRAY_SIZE(mtk_vul1_ch1_mix)),
+	SND_SOC_DAPM_MIXER("VUL1_CH2", SND_SOC_NOPM, 0, 0,
+			   mtk_vul1_ch2_mix, ARRAY_SIZE(mtk_vul1_ch2_mix)),
+
+	/* DAPM needs a source, the amplifier has no capture DAI */
+	SND_SOC_DAPM_INPUT("I2SIN4 Pin"),
 
 	SND_SOC_DAPM_SUPPLY_S("I2SOUT4 CLK", SUPPLY_SEQ_I2S_CLK,
 			      SND_SOC_NOPM, 0, 0, mt6878_i2sout4_clk_event,
@@ -219,6 +242,18 @@ static const struct snd_soc_dapm_route mtk_dai_i2sout4_routes[] = {
 	{"I2SOUT4", NULL, "I2SIN4 Enable"},
 	{"I2SOUT4 Enable", NULL, "I2SOUT4 CLK"},
 	{"I2SIN4 Enable", NULL, "I2SOUT4 CLK"},
+
+	{"VUL1_CH1", "I2SIN4_CH1", "I2SIN4"},
+	{"VUL1_CH2", "I2SIN4_CH2", "I2SIN4"},
+	{"VUL1_CH2", "DL1_CH2", "DL1"},
+
+	{"UL1", NULL, "VUL1_CH1"},
+	{"UL1", NULL, "VUL1_CH2"},
+
+	{"I2SIN4", NULL, "I2SIN4 Pin"},
+	/* ETDM_OUT4 drives the bit clock */
+	{"I2SIN4", NULL, "I2SOUT4 Enable"},
+	{"I2SIN4", NULL, "I2SIN4 Enable"},
 };
 
 /* dai ops */
@@ -332,7 +367,7 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 			   (ETDM_IN_CON1_INITIAL_POINT_MASK << ETDM_IN_CON1_INITIAL_POINT_SFT) |
 			   BIT(ETDM_IN_CON1_LRCK_RESET_SFT),
 			   (0x5 << ETDM_IN_CON1_INITIAL_COUNT_SFT) |
-			   (0x4 << ETDM_IN_CON1_INITIAL_POINT_SFT) |
+			   (0x3 << ETDM_IN_CON1_INITIAL_POINT_SFT) |
 			   BIT(ETDM_IN_CON1_LRCK_RESET_SFT));
 	regmap_update_bits(afe->regmap, ETDM_IN4_CON2,
 			   (ETDM_IN_CON2_CLOCK_SOURCE_MASK << ETDM_IN_CON2_CLOCK_SOURCE_SFT) |
@@ -345,6 +380,12 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 	regmap_update_bits(afe->regmap, ETDM_IN4_CON4,
 			   ETDM_IN_CON4_RELATCH_EN_MASK << ETDM_IN_CON4_RELATCH_EN_SFT,
 			   etdm_conn << ETDM_IN_CON4_RELATCH_EN_SFT);
+	regmap_update_bits(afe->regmap, ETDM_IN4_CON8,
+			   ETDM_IN_CON8_USE_AFIFO | ETDM_IN_CON8_AFIFO_MODE, 0);
+	regmap_update_bits(afe->regmap, ETDM_IN4_CON9,
+			   ETDM_IN_CON9_ALMOST_END |
+			   (ETDM_IN_CON9_OUT2LATCH_MASK << ETDM_IN_CON9_OUT2LATCH_SFT),
+			   0x6 << ETDM_IN_CON9_OUT2LATCH_SFT);
 	regmap_update_bits(afe->regmap, ETDM_IN4_CON0,
 			   BIT(ETDM_IN_CON0_SYNC_MODE_SFT) |
 			   (ETDM_IN_CON0_FMT_MASK << ETDM_IN_CON0_FMT_SFT) |
@@ -389,6 +430,19 @@ static struct snd_soc_dai_driver mtk_dai_i2sout4_driver[] = {
 		.id = MT6878_DAI_I2S_OUT4,
 		.playback = {
 			.stream_name = "I2SOUT4",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = MTK_I2SOUT4_RATES,
+			.formats = MTK_I2SOUT4_FORMATS,
+		},
+		.ops = &mtk_dai_i2sout4_ops,
+	},
+	{
+		/* the same bus, so the same setup */
+		.name = "I2SIN4",
+		.id = MT6878_DAI_I2S_IN4,
+		.capture = {
+			.stream_name = "I2SIN4",
 			.channels_min = 1,
 			.channels_max = 2,
 			.rates = MTK_I2SOUT4_RATES,

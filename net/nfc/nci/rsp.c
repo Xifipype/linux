@@ -41,6 +41,9 @@ static void nci_core_reset_rsp_packet(struct nci_dev *ndev,
 		}
 
 		nci_req_complete(ndev, rsp->status);
+	} else if (rsp->status != NCI_STATUS_OK) {
+		/* NCI 2.x sends no notification after a failed reset */
+		nci_req_complete(ndev, rsp->status);
 	}
 }
 

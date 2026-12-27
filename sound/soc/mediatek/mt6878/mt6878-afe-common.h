@@ -70,14 +70,20 @@ enum {
 	MT6878_MEMIF_DL8,
 	/* uplink (capture) memif; VUL9 is the primary ADDA capture interface */
 	MT6878_MEMIF_VUL9,
+	/* sense signal of the speaker amplifier */
+	MT6878_MEMIF_VUL1,
+	/* speech of the modem, for a headset that is not on the codec */
+	MT6878_MEMIF_VUL4,
 	MT6878_MEMIF_NUM,
 	/*
 	 * Backend DAIs continue the id space after the memifs (the DAI id is
 	 * used to index dai_priv[]). ADDA is the internal PMIC-codec downlink;
-	 * I2S_OUT4 is the external I2S/ETDM port that feeds the speaker amp.
+	 * I2S_OUT4 is the external I2S/ETDM port that feeds the speaker amp,
+	 * I2S_IN4 the other direction of the same bus.
 	 */
 	MT6878_DAI_ADDA = MT6878_MEMIF_NUM,
 	MT6878_DAI_I2S_OUT4,
+	MT6878_DAI_I2S_IN4,
 	MT6878_DAI_PCM_1,		/* modem (MD1) speech PCM interface */
 	MT6878_DAI_HOSTLESS_SPEECH,	/* clocks PCM 1 during a call */
 	MT6878_DAI_NUM,
@@ -96,6 +102,9 @@ enum {
 	MT6878_IRQ_8,
 	/* dedicated periodic counter for the VUL9 capture memif */
 	MT6878_IRQ_9,
+	/* the same for VUL1 and VUL4 */
+	MT6878_IRQ_10,
+	MT6878_IRQ_11,
 	MT6878_IRQ_NUM,
 };
 

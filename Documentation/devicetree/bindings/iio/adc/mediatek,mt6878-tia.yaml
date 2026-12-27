@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/adc/mediatek,mt6878-tia.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6878 thermistor readings of the MT6685 PMIC
+
+maintainers:
+  - Jonathan Cameron <jic23@kernel.org>
+
+description:
+  The MT6685 PMIC measures the resistance of up to five thermistors on its own.
+  The SPMI controller of the SoC keeps the latest result of each of them in a
+  register. The channel number is the number of that register.
+
+properties:
+  compatible:
+    const: mediatek,mt6878-tia
+
+  reg:
+    maxItems: 1
+
+  "#io-channel-cells":
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - "#io-channel-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    adc@1c013120 {
+        compatible = "mediatek,mt6878-tia";
+        reg = <0x1c013120 0x14>;
+        #io-channel-cells = <1>;
+    };

@@ -6,7 +6,7 @@
  * Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
  *
  * The register sequences follow the vendor mtk_csi_phy_3_1 implementation.
- * Only the D-PHY receiver is supported.
+ * D-PHY and C-PHY receivers are supported.
  */
 
 #include <linux/bitfield.h>
@@ -15,6 +15,7 @@
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <media/mipi-csi2.h>
+#include <media/v4l2-common.h>
 
 #include "mtk_cam-seninf.h"
 #include "mtk_cam-seninf-hw.h"
@@ -32,6 +33,10 @@
  * higher VCORE level, which is not supported yet.
  */
 #define SENINF_DEFAULT_CLK_HZ	312000000ULL
+
+/* the settle times the vendor driver uses by default, in ns */
+#define SENINF_DPHY_SETTLE_NS	100
+#define SENINF_CPHY_SETTLE_NS	70
 
 /* the HS trail the PHY expects at 1 Mbps, in ns */
 #define SENINF_HS_TRAIL_NS_MBPS	224000
@@ -172,14 +177,24 @@ static u32 seninf_bpp(struct seninf_ctx *ctx)
 	}
 }
 
-/* D-PHY bit rate of one data lane */
-static u64 dphy_lane_rate(struct seninf_ctx *ctx)
+/*
+ * Bit rate of one D-PHY lane or symbol rate of one C-PHY trio, 0 if unknown.
+ * The pixel rate of the sensor is only a fallback: it describes the pixel
+ * array and may differ from the rate on the link.
+ */
+static u64 csi_lane_rate(struct seninf_ctx *ctx)
 {
+	struct media_pad *pad = &ctx->sensor_sd->entity.pads[ctx->sensor_pad_idx];
+	/* seven C-PHY symbols carry 16 bits */
+	u32 mul = seninf_bpp(ctx) * (ctx->is_cphy ? 7 : 16);
+	s64 freq;
+
 	if (!ctx->num_data_lanes)
 		return 0;
 
-	return div_u64(ctx->mipi_pixel_rate * seninf_bpp(ctx),
-		       ctx->num_data_lanes);
+	freq = v4l2_get_link_freq(pad, mul, 2 * 16 * ctx->num_data_lanes);
+
+	return freq > 0 ? freq * 2 : 0;
 }
 
 int mtk_cam_seninf_init_iomem(struct seninf_ctx *ctx, void __iomem *if_base,
@@ -366,10 +381,10 @@ int mtk_cam_seninf_set_cammux_vc(struct seninf_ctx *ctx, int cam_mux,
 
 /*
  * Map a VC/DT pair to a capture tag. Each register page holds four tags;
- * "first" marks the tag that starts a frame.
+ * nothing is captured for a tag that is not enabled.
  */
 int mtk_cam_seninf_set_cammux_tag(struct seninf_ctx *ctx, int cam_mux,
-				  int vc_sel, int dt_sel, int tag, bool first)
+				  int vc_sel, int dt_sel, int tag, bool enable)
 {
 	void __iomem *base;
 	u32 shift;
@@ -381,9 +396,9 @@ int mtk_cam_seninf_set_cammux_tag(struct seninf_ctx *ctx, int cam_mux,
 	shift = (tag % 4) * 8;
 	seninf_rmw(base, CAM_MUX_PCSR_OPT, CAM_MUX_PCSR_TAG_PAGE, tag / 4);
 	seninf_rmw(base, CAM_MUX_PCSR_TAG_VC, GENMASK(7, 0) << shift,
-		   (first ? BIT(7) : 0) | (vc_sel & 0x1f));
+		   (enable ? BIT(7) : 0) | (vc_sel & 0x1f));
 	seninf_rmw(base, CAM_MUX_PCSR_TAG_DT, GENMASK(7, 0) << shift,
-		   (first ? BIT(7) : 0) | (dt_sel & 0x3f));
+		   (enable ? BIT(7) : 0) | (dt_sel & 0x3f));
 
 	return 0;
 }
@@ -448,8 +463,12 @@ int mtk_cam_seninf_set_vc(struct seninf_ctx *ctx, u32 seninf_idx,
 	for (i = 0; i < vcinfo->cnt; i++) {
 		u32 di = SENINF_CSI2_DI_CTRL(i);
 
+		if (vcinfo->vc[i].feature == VC_PDAF_STATS &&
+		    ctx->pad2cam[vcinfo->vc[i].out_pad] == 0xff)
+			continue;
+
 		seninf_rmw(csi2, di, SENINF_CSI2_DI_DT, vcinfo->vc[i].dt);
-		seninf_rmw(csi2, di, SENINF_CSI2_DI_VC, 0);
+		seninf_rmw(csi2, di, SENINF_CSI2_DI_VC, vcinfo->vc[i].vc);
 		seninf_rmw(csi2, di, SENINF_CSI2_DI_GRP, 1);
 		seninf_set(csi2, di, SENINF_CSI2_DI_EN);
 		seninf_set(csi2, SENINF_CSI2_CH_CTRL(0),
@@ -654,16 +673,19 @@ static void csirx_apply_efuse(struct seninf_ctx *ctx)
 		csirx_phy_a_efuse(ctx->reg_ana_csi_rx[ctx->port], efuse, 12);
 }
 
-/* settle in seninf clock cycles: @ns, or the vendor default for 0 */
-static u32 dphy_settle_cycles(u64 clk, u32 ns)
+/*
+ * settle in seninf clock cycles: @ns, or for 0 the vendor default, which
+ * takes six cycles of receiver latency into account
+ */
+static u32 csi_settle_cycles(u64 clk, u32 ns, u32 default_ns)
 {
 	if (ns)
 		return DIV_ROUND_UP_ULL(clk * ns, NSEC_PER_SEC);
 
-	return div_u64(clk, 10000000) - ((clk * 100) % NSEC_PER_SEC ? 5 : 6);
+	return DIV_ROUND_UP_ULL(clk * default_ns, NSEC_PER_SEC) - 6;
 }
 
-static void csirx_dphy_timing(struct seninf_ctx *ctx)
+static void csirx_timing(struct seninf_ctx *ctx)
 {
 	void __iomem *top = ctx->reg_ana_dphy_top[ctx->port];
 	bool custom = ctx->dphy_settle_delay_dt || ctx->settle_delay_ck;
@@ -671,13 +693,21 @@ static void csirx_dphy_timing(struct seninf_ctx *ctx)
 	u32 settle_dt, settle_ck = 0, trail = 0;
 	int i;
 
-	settle_dt = dphy_settle_cycles(clk, custom ?
-					    ctx->dphy_settle_delay_dt : 0);
-	if (custom)
-		settle_ck = dphy_settle_cycles(clk, ctx->settle_delay_ck);
+	if (ctx->is_cphy) {
+		settle_dt = csi_settle_cycles(clk, ctx->cphy_settle_delay_dt,
+					      SENINF_CPHY_SETTLE_NS);
+		settle_ck = settle_dt;
+	} else {
+		settle_dt = csi_settle_cycles(clk, custom ?
+					      ctx->dphy_settle_delay_dt : 0,
+					      SENINF_DPHY_SETTLE_NS);
+		if (custom)
+			settle_ck = csi_settle_cycles(clk, ctx->settle_delay_ck,
+						      SENINF_DPHY_SETTLE_NS);
+	}
 
-	if (ctx->hs_trail_parameter) {
-		u64 mbps = div_u64(dphy_lane_rate(ctx), 1000000);
+	if (ctx->hs_trail_parameter && !ctx->is_cphy) {
+		u64 mbps = div_u64(csi_lane_rate(ctx), 1000000);
 		u32 ns = mbps ? div64_u64(SENINF_HS_TRAIL_NS_MBPS, mbps) : 0;
 
 		if (ctx->hs_trail_parameter <= ns)
@@ -700,6 +730,13 @@ static void csirx_dphy_timing(struct seninf_ctx *ctx)
 	for (i = 0; i < 4; i++)
 		seninf_rmw(top, DPHY_RX_DATA_LANE_HS_PARAMETER(i),
 			   RG_DPHY_RX_LD_HS_TRAIL_EN, !!trail);
+
+	if (ctx->is_cphy) {
+		for (i = 0; i < 2; i++)
+			seninf_clr(top, DPHY_RX_CLOCK_LANE_HS_PARAMETER(i),
+				   RG_DPHY_RX_HS_SETTLE_SEL);
+		return;
+	}
 
 	seninf_set(top, DPHY_RX_DESKEW_CTRL, BIT(8));
 	for (i = 0; i < 4; i++)
@@ -1017,7 +1054,7 @@ static int csirx_dphy_setting(struct seninf_ctx *ctx)
 	void __iomem *b = ctx->reg_ana_csi_rx[ctx->port_b];
 	void __iomem *top = ctx->reg_ana_dphy_top[ctx->port];
 	u32 lanes = ctx->num_data_lanes;
-	u64 rate = dphy_lane_rate(ctx);
+	u64 rate = csi_lane_rate(ctx);
 	u32 rx_en = readl(top + DPHY_RX_HS_RX_EN_SW);
 	u32 lpf;
 	int i, ret;
@@ -1071,17 +1108,6 @@ static int csirx_dphy_setting(struct seninf_ctx *ctx)
 	writel(0xf, top + DPHY_RX_IRQ_EN);
 
 	return 0;
-}
-
-static u64 cphy_symbol_rate(struct seninf_ctx *ctx)
-{
-	u64 rate = ctx->mipi_pixel_rate * 10 * 7;
-
-	if (!ctx->num_data_lanes)
-		return 0;
-
-	do_div(rate, ctx->num_data_lanes * 16);
-	return rate;
 }
 
 static void csirx_phy_a_cphy_rate(void __iomem *base, u64 rate)
@@ -1145,10 +1171,10 @@ static int csirx_cphy_setting(struct seninf_ctx *ctx)
 	void __iomem *dphy = ctx->reg_ana_dphy_top[ctx->port];
 	void __iomem *cphy = ctx->reg_ana_cphy_top[ctx->port];
 	u32 lanes = ctx->num_data_lanes;
-	u64 rate = cphy_symbol_rate(ctx);
+	u64 rate = csi_lane_rate(ctx);
 	u32 dummy_num = (ctx->is_4d1c && lanes > 1) ? 4 : 6;
 
-	if (rate >= 4500000000ULL) {
+	if (!rate || rate >= 4500000000ULL) {
 		dev_err(ctx->dev, "C-PHY symbol rate %llu sps not supported\n",
 			rate);
 		return -EINVAL;
@@ -1247,7 +1273,7 @@ int mtk_cam_seninf_set_csi_mipi(struct seninf_ctx *ctx)
 	if (ctx->is_4d1c)
 		csirx_phy_a_init(ctx->reg_ana_csi_rx[ctx->port_b]);
 	csirx_apply_efuse(ctx);
-	csirx_dphy_timing(ctx);
+	csirx_timing(ctx);
 	seninf_set(ctx->reg_ana_cphy_top[ctx->port], CPHY_RX_DETECT_CTRL_POST,
 		   BIT(4));
 	csirx_mac_top_setting(ctx);

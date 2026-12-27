@@ -7,6 +7,7 @@
 #include <linux/cpufreq.h>
 #include <linux/energy_model.h>
 #include <linux/init.h>
+#include <linux/interconnect.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -15,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/topology.h>
 
 #define LUT_MAX_ENTRIES			32U
 #define LUT_FREQ			GENMASK(11, 0)
@@ -49,6 +51,7 @@ struct mtk_cpufreq_domain {
 	void __iomem *reg_bases[REG_ARRAY_SIZE];
 	struct resource *res;
 	void __iomem *base;
+	struct icc_path *icc;
 	int nr_opp;
 };
 
@@ -66,6 +69,17 @@ static const struct mtk_cpufreq_variant cpufreq_mtk_base_variant = {
 		[REG_FREQ_HW_STATE]	= 0x8c,
 		[REG_EM_POWER_TBL]	= 0x90,
 		[REG_FREQ_LATENCY]	= 0x110,
+	},
+};
+
+static const struct mtk_cpufreq_variant cpufreq_mtk_mt6878_variant = {
+	.reg_offsets = {
+		[REG_FREQ_LUT_TABLE]	= 0x0,
+		[REG_FREQ_ENABLE]	= 0x84,
+		[REG_FREQ_PERF_STATE]	= 0x88,
+		[REG_FREQ_HW_STATE]	= 0x8c,
+		[REG_EM_POWER_TBL]	= 0x90,
+		[REG_FREQ_LATENCY]	= 0x114,
 	},
 };
 
@@ -133,11 +147,32 @@ static void mtk_cpufreq_hw_fdvfs_switch(unsigned int target_freq,
 	}
 }
 
+/*
+ * How fast the DRAM has to be at least, in kBps: 13.4 GB/s for the two fastest
+ * steps of the big cores and DDR3200, what the bootloader leaves behind, from
+ * half of the highest frequency on. Below that it only depends on the traffic
+ * that the DVFSRC measures.
+ */
+static u32 mtk_cpufreq_hw_peak_bw(struct cpufreq_policy *policy,
+				  unsigned int index)
+{
+	if (index < 2 &&
+	    arch_scale_cpu_capacity(policy->cpu) == SCHED_CAPACITY_SCALE)
+		return 13400000;
+	if (policy->freq_table[index].frequency >=
+	    policy->freq_table[0].frequency / 2)
+		return 6600000;
+	return 0;
+}
+
 static int mtk_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 				       unsigned int index)
 {
 	struct mtk_cpufreq_domain *data = policy->driver_data;
 	unsigned int target_freq;
+
+	/* Only costs speed if it fails */
+	icc_set_bw(data->icc, 0, mtk_cpufreq_hw_peak_bw(policy, index));
 
 	if (data->parent->fdvfs) {
 		target_freq = policy->freq_table[index].frequency;
@@ -251,15 +286,21 @@ static int mtk_cpu_resources_init(struct platform_device *pdev,
 
 	data->parent = priv;
 
+	data->icc = of_icc_get(dev, NULL);
+	if (IS_ERR(data->icc))
+		return dev_err_probe(dev, PTR_ERR(data->icc), "no DRAM path\n");
+
 	res = platform_get_resource(pdev, IORESOURCE_MEM, index);
 	if (!res) {
 		dev_err(dev, "failed to get mem resource %d\n", index);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto put_icc;
 	}
 
 	if (!request_mem_region(res->start, resource_size(res), res->name)) {
 		dev_err(dev, "failed to request resource %pR\n", res);
-		return -EBUSY;
+		ret = -EBUSY;
+		goto put_icc;
 	}
 
 	base = ioremap(res->start, resource_size(res));
@@ -287,6 +328,8 @@ static int mtk_cpu_resources_init(struct platform_device *pdev,
 	return 0;
 release_region:
 	release_mem_region(res->start, resource_size(res));
+put_icc:
+	icc_put(data->icc);
 	return ret;
 }
 
@@ -312,7 +355,8 @@ static int mtk_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		latency = CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS;
 
 	policy->cpuinfo.transition_latency = latency;
-	policy->fast_switch_possible = true;
+	/* The votes can sleep */
+	policy->fast_switch_possible = !data->icc;
 
 	/* HW should be in enabled state to proceed now */
 	writel_relaxed(0x1, data->reg_bases[REG_FREQ_ENABLE]);
@@ -341,6 +385,22 @@ static void mtk_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 	writel_relaxed(0x0, data->reg_bases[REG_FREQ_ENABLE]);
 	iounmap(base);
 	release_mem_region(res->start, resource_size(res));
+	icc_put(data->icc);
+}
+
+/* The CPUs keep their frequency while they sleep, but need no DRAM for it */
+static int mtk_cpufreq_hw_suspend(struct cpufreq_policy *policy)
+{
+	struct mtk_cpufreq_domain *data = policy->driver_data;
+
+	return icc_disable(data->icc);
+}
+
+static int mtk_cpufreq_hw_resume(struct cpufreq_policy *policy)
+{
+	struct mtk_cpufreq_domain *data = policy->driver_data;
+
+	return icc_enable(data->icc);
 }
 
 static void mtk_cpufreq_register_em(struct cpufreq_policy *policy)
@@ -361,6 +421,8 @@ static struct cpufreq_driver cpufreq_mtk_hw_driver = {
 	.get		= mtk_cpufreq_hw_get,
 	.init		= mtk_cpufreq_hw_cpu_init,
 	.exit		= mtk_cpufreq_hw_cpu_exit,
+	.suspend	= mtk_cpufreq_hw_suspend,
+	.resume		= mtk_cpufreq_hw_resume,
 	.register_em	= mtk_cpufreq_register_em,
 	.fast_switch	= mtk_cpufreq_hw_fast_switch,
 	.name		= "mtk-cpufreq-hw",
@@ -422,6 +484,7 @@ static void mtk_cpufreq_hw_driver_remove(struct platform_device *pdev)
 
 static const struct of_device_id mtk_cpufreq_hw_match[] = {
 	{ .compatible = "mediatek,cpufreq-hw", .data = &cpufreq_mtk_base_variant },
+	{ .compatible = "mediatek,mt6878-cpufreq-hw", .data = &cpufreq_mtk_mt6878_variant },
 	{ .compatible = "mediatek,mt8196-cpufreq-hw", .data = &cpufreq_mtk_mt8196_variant },
 	{}
 };

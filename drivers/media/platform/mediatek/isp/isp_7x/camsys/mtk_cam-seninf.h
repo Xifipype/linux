@@ -20,6 +20,7 @@ struct seninf_mux {
 };
 
 struct seninf_vc {
+	u8 vc;
 	u8 dt;
 	u8 feature;
 	u8 out_pad;
@@ -32,6 +33,9 @@ struct seninf_vc {
 struct seninf_vcinfo {
 	struct seninf_vc vc[SENINF_VC_MAXCNT];
 	int cnt;
+	/* size of the phase detection lines, 0 without */
+	u32 pd_width;
+	u32 pd_height;
 };
 
 struct seninf_dfs {

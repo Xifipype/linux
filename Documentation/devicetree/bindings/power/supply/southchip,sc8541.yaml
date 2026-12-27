@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/southchip,sc8541.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Southchip SC8541 and compatible 2:1 charge pumps
+
+maintainers:
+  - Sebastian Reichel <sre@kernel.org>
+
+description:
+  Charge pumps that charge a single cell battery with half the voltage and twice
+  the current of their input. The input has to come from a programmable source.
+  A board can have a node for each of the chips that may be fitted, the chip
+  that is there is found by its identification register.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    enum:
+      - nuvolta,nu2115
+      - sgmicro,sgm41606s
+      - southchip,sc8541
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+    i2c {
+      #address-cells = <1>;
+      #size-cells = <0>;
+
+      charger@6a {
+        compatible = "southchip,sc8541";
+        reg = <0x6a>;
+        interrupts-extended = <&pio 12 IRQ_TYPE_EDGE_FALLING>;
+      };
+    };

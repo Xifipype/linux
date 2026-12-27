@@ -575,6 +575,8 @@ struct tcpm_port {
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
 	enum power_supply_usb_type usb_type;
+	/* Last fault that the source has reported since it was attached */
+	int source_health;
 
 	u32 bist_request;
 
@@ -1294,7 +1296,10 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 	else
 		orientation = TYPEC_ORIENTATION_REVERSE;
 
-	if (port->typec_caps.data == TYPEC_PORT_DRD) {
+	if (state == TYPEC_MODE_AUDIO) {
+		/* The data lines carry the audio signals */
+		usb_role = USB_ROLE_NONE;
+	} else if (port->typec_caps.data == TYPEC_PORT_DRD) {
 		if (data == TYPEC_HOST)
 			usb_role = USB_ROLE_HOST;
 		else
@@ -3886,6 +3891,23 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	}
 }
 
+static void tcpm_handle_source_status(struct tcpm_port *port, const u8 *sdb)
+{
+	u8 event_flags = sdb[USB_PD_EXT_SDB_EVENT_FLAGS];
+
+	if (event_flags & USB_PD_EXT_SDB_EVENT_OTP)
+		port->source_health = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (event_flags & USB_PD_EXT_SDB_EVENT_OVP)
+		port->source_health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	else if (event_flags & USB_PD_EXT_SDB_EVENT_OCP)
+		port->source_health = POWER_SUPPLY_HEALTH_OVERCURRENT;
+	else
+		return;
+
+	tcpm_log(port, "Source reports a fault, event flags %#x", event_flags);
+	power_supply_changed(port->psy);
+}
+
 static void tcpm_pd_ext_msg_request(struct tcpm_port *port,
 				    const struct pd_message *msg)
 {
@@ -3915,6 +3937,9 @@ static void tcpm_pd_ext_msg_request(struct tcpm_port *port,
 	case PD_EXT_STATUS:
 	case PD_EXT_PPS_STATUS:
 		if (port->ams == GETTING_SOURCE_SINK_STATUS) {
+			if (type == PD_EXT_STATUS && port->pwr_role == TYPEC_SINK &&
+			    data_size > USB_PD_EXT_SDB_EVENT_FLAGS)
+				tcpm_handle_source_status(port, msg->ext_msg.data);
 			tcpm_ams_finish(port);
 			tcpm_set_state(port, ready_state(port), 0);
 		} else {
@@ -4936,6 +4961,7 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->attached = false;
 	port->pd_capable = false;
 	port->pps_data.supported = false;
+	port->source_health = POWER_SUPPLY_HEALTH_GOOD;
 	tcpm_set_partner_usb_comm_capable(port, false);
 
 	/*
@@ -8202,6 +8228,7 @@ static enum power_supply_property tcpm_psy_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_HEALTH,
 };
 
 static int tcpm_psy_get_online(struct tcpm_port *port,
@@ -8325,6 +8352,9 @@ static int tcpm_psy_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = tcpm_psy_get_current_now(port, val);
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		val->intval = port->source_health;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
 		tcpm_psy_get_input_power_limit(port, val);
@@ -8458,6 +8488,7 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 	port->psy_desc.property_is_writeable = tcpm_psy_prop_writeable;
 
 	port->usb_type = POWER_SUPPLY_USB_TYPE_C;
+	port->source_health = POWER_SUPPLY_HEALTH_GOOD;
 
 	port->psy = devm_power_supply_register(port->dev, &port->psy_desc,
 					       &psy_cfg);

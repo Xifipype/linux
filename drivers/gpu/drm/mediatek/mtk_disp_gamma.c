@@ -18,6 +18,9 @@
 
 #define DISP_GAMMA_EN				0x0000
 #define GAMMA_EN					BIT(0)
+#define DISP_GAMMA_SHADOW_SRAM			0x0014
+#define GAMMA_SRAM_OUT_SEL				BIT(0)
+#define GAMMA_SRAM_CONFIG_SEL				BIT(1)
 #define DISP_GAMMA_CFG				0x0020
 #define GAMMA_RELAY_MODE				BIT(0)
 #define GAMMA_LUT_EN					BIT(1)
@@ -45,6 +48,7 @@
 struct mtk_disp_gamma_data {
 	bool has_dither;
 	bool lut_diff;
+	bool has_two_luts;
 	u16 lut_bank_size;
 	u16 lut_size;
 	u8 lut_bits;
@@ -123,13 +127,23 @@ void mtk_gamma_set(struct device *dev, struct drm_crtc_state *state)
 	int cur_bank, num_lut_banks;
 	struct drm_color_lut *lut;
 	unsigned int i;
+	u32 sram = 0;
 
-	/* If there's no gamma lut there's nothing to do here. */
-	if (!state->gamma_lut)
+	if (!state->gamma_lut) {
+		cfg_val = readl(gamma->regs + DISP_GAMMA_CFG);
+		writel(cfg_val & ~GAMMA_LUT_EN, gamma->regs + DISP_GAMMA_CFG);
 		return;
+	}
 
 	num_lut_banks = gamma->data->lut_size / gamma->data->lut_bank_size;
 	lut = (struct drm_color_lut *)state->gamma_lut->data;
+
+	/* Fill the table that is not in use */
+	if (gamma->data->has_two_luts) {
+		sram = ~readl(gamma->regs + DISP_GAMMA_SHADOW_SRAM) & GAMMA_SRAM_OUT_SEL;
+		writel(FIELD_PREP(GAMMA_SRAM_CONFIG_SEL, sram) | !sram,
+		       gamma->regs + DISP_GAMMA_SHADOW_SRAM);
+	}
 
 	/* Switch to 12 bits data mode if supported */
 	data_mode = FIELD_PREP(DISP_GAMMA_BANK_DATA_MODE, !!(lut_bits == 12));
@@ -204,6 +218,10 @@ void mtk_gamma_set(struct device *dev, struct drm_crtc_state *state)
 	cfg_val &= ~GAMMA_RELAY_MODE;
 
 	writel(cfg_val, gamma->regs + DISP_GAMMA_CFG);
+
+	if (gamma->data->has_two_luts)
+		writel(FIELD_PREP(GAMMA_SRAM_CONFIG_SEL, sram) | sram,
+		       gamma->regs + DISP_GAMMA_SHADOW_SRAM);
 }
 
 void mtk_gamma_config(struct device *dev, unsigned int w,
@@ -294,6 +312,14 @@ static void mtk_disp_gamma_remove(struct platform_device *pdev)
 	component_del(&pdev->dev, &mtk_disp_gamma_component_ops);
 }
 
+static const struct mtk_disp_gamma_data mt6878_gamma_driver_data = {
+	.has_two_luts = true,
+	.lut_bank_size = 256,
+	.lut_bits = 12,
+	.lut_diff = true,
+	.lut_size = 1024,
+};
+
 static const struct mtk_disp_gamma_data mt8173_gamma_driver_data = {
 	.has_dither = true,
 	.lut_bank_size = 512,
@@ -321,7 +347,7 @@ static const struct of_device_id mtk_disp_gamma_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt8183-disp-gamma",
 	  .data = &mt8183_gamma_driver_data},
 	{ .compatible = "mediatek,mt6878-disp-gamma",
-	  .data = &mt8195_gamma_driver_data},
+	  .data = &mt6878_gamma_driver_data},
 	{ .compatible = "mediatek,mt8195-disp-gamma",
 	  .data = &mt8195_gamma_driver_data},
 	{},

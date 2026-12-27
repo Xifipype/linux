@@ -13,6 +13,7 @@ properties:
   compatible:
     oneOf:
       - const: nxp,nxp-nci-i2c
+      - const: tms,thn31 # Tsingteng, same host interface with a few quirks
       - items:
           - enum:
               - nxp,nq310

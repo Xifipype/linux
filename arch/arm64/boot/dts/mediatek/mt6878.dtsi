@@ -63,7 +63,7 @@
 
 		cpu0: cpu@0 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a78";
+			compatible = "arm,cortex-a55";
 			reg = <0x0>;
 			performance-domains = <&performance 0>;
 			enable-method = "psci";
@@ -74,7 +74,7 @@
 
 		cpu1: cpu@1 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a78";
+			compatible = "arm,cortex-a55";
 			reg = <0x100>;
 			performance-domains = <&performance 0>;
 			enable-method = "psci";
@@ -85,7 +85,7 @@
 
 		cpu2: cpu@2 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a78";
+			compatible = "arm,cortex-a55";
 			reg = <0x200>;
 			performance-domains = <&performance 0>;
 			enable-method = "psci";
@@ -96,7 +96,7 @@
 
 		cpu3: cpu@3 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a78";
+			compatible = "arm,cortex-a55";
 			reg = <0x300>;
 			performance-domains = <&performance 0>;
 			enable-method = "psci";
@@ -107,7 +107,7 @@
 
 		cpu4: cpu@100 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a55";
+			compatible = "arm,cortex-a78";
 			reg = <0x400>;
 			performance-domains = <&performance 1>;
 			enable-method = "psci";
@@ -118,7 +118,7 @@
 
 		cpu5: cpu@101 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a55";
+			compatible = "arm,cortex-a78";
 			reg = <0x500>;
 			performance-domains = <&performance 1>;
 			enable-method = "psci";
@@ -129,7 +129,7 @@
 
 		cpu6: cpu@102 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a55";
+			compatible = "arm,cortex-a78";
 			reg = <0x600>;
 			performance-domains = <&performance 1>;
 			enable-method = "psci";
@@ -140,7 +140,7 @@
 
 		cpu7: cpu@103 {
 			device_type = "cpu";
-			compatible = "arm,cortex-a55";
+			compatible = "arm,cortex-a78";
 			reg = <0x700>;
 			performance-domains = <&performance 1>;
 			enable-method = "psci";
@@ -285,6 +285,11 @@
 		interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_HIGH 0>;
 	};
 
+	mobicore {
+		compatible = "trustonic,mobicore";
+		interrupts = <GIC_SPI 112 IRQ_TYPE_EDGE_RISING 0>;
+	};
+
 	psci {
 		compatible = "arm,psci-1.0";
 		method = "smc";
@@ -298,7 +303,7 @@
 		#size-cells = <1>;
 
 		performance: performance-controller@11bc00 {
-			compatible = "mediatek,cpufreq-hw";
+			compatible = "mediatek,mt6878-cpufreq-hw", "mediatek,cpufreq-hw";
 			reg = <0x0011bc10 0x120>,
 			      <0x0011bd30 0x120>;
 			#performance-domain-cells = <1>;
@@ -1156,6 +1161,128 @@
 			power-domains = <&spm MT6878_POWER_DOMAIN_DISP>;
 		};
 
+		vdecsys: clock-controller@1602f000 {
+			compatible = "mediatek,mt6878-vdecsys", "syscon";
+			reg = <0x1602f000 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		vencsys: clock-controller@17000000 {
+			compatible = "mediatek,mt6878-vencsys", "syscon";
+			reg = <0x17000000 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * Everything that powers up the video codecs or the processor
+		 * that runs them, to enable or disable it as a whole.
+		 */
+		vcodec_bus: vcodec-bus {
+			compatible = "simple-bus";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+			status = "disabled";
+
+			vdec: video-codec@16000000 {
+				compatible = "mediatek,mt6878-vcodec-dec";
+				reg = <0x16000000 0x1000>;
+				clocks = <&vdecsys CLK_VDE2_VDEC_CKEN>;
+				iommus = <&disp_iommu 0x2a2>;
+				power-domains = <&spm MT6878_POWER_DOMAIN_VDEC>;
+				mediatek,larb = <&smi_larb4>;
+				mediatek,vcp = <&vcp>;
+			};
+
+			smi_larb4: smi@1602e000 {
+				compatible = "mediatek,mt6878-smi-larb";
+				reg = <0x1602e000 0x1000>;
+				mediatek,smi = <&smi_common_disp>;
+				mediatek,larb-id = <4>;
+				clocks = <&vdecsys CLK_VDE2_LARB_CKEN>,
+					 <&vdecsys CLK_VDE2_LARB_CKEN>;
+				clock-names = "apb", "smi";
+				power-domains = <&spm MT6878_POWER_DOMAIN_VDEC>;
+			};
+
+			smi_larb7: smi@17010000 {
+				compatible = "mediatek,mt6878-smi-larb";
+				reg = <0x17010000 0x1000>;
+				mediatek,smi = <&smi_common_disp>;
+				mediatek,larb-id = <7>;
+				clocks = <&vencsys CLK_VEN1_CKE0_LARB>,
+					 <&vencsys CLK_VEN1_CKE1_VENC>;
+				clock-names = "apb", "smi";
+				power-domains = <&spm MT6878_POWER_DOMAIN_VENC>;
+			};
+
+			venc: video-codec@17020000 {
+				compatible = "mediatek,mt6878-vcodec-enc";
+				reg = <0x17020000 0x6000>;
+				clocks = <&vencsys CLK_VEN1_CKE1_VENC>,
+					 <&topckgen CLK_TOP_VENC_SEL>;
+				clock-names = "venc", "sel";
+				/*
+				 * 250 MHz, the lowest operating point. The others
+				 * need a dvfsrc-vcore-supply.
+				 */
+				assigned-clocks = <&topckgen CLK_TOP_VENC_SEL>;
+				assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D5_D2>;
+				operating-points-v2 = <&venc_opp_table>;
+				iommus = <&disp_iommu 0x2a3>;
+				power-domains = <&spm MT6878_POWER_DOMAIN_VENC>;
+				mediatek,larb = <&smi_larb7>;
+				mediatek,vcp = <&vcp>;
+
+				/* A little above the clocks, which round down */
+				venc_opp_table: opp-table {
+					compatible = "operating-points-v2";
+
+					opp-250000000 {
+						opp-hz = /bits/ 64 <250000000>;
+						opp-microvolt = <575000 575000 725000>;
+					};
+
+					opp-344000000 {
+						opp-hz = /bits/ 64 <344000000>;
+						opp-microvolt = <600000 600000 725000>;
+					};
+
+					opp-459000000 {
+						opp-hz = /bits/ 64 <459000000>;
+						opp-microvolt = <650000 650000 725000>;
+					};
+
+					opp-625000000 {
+						opp-hz = /bits/ 64 <625000000>;
+						opp-microvolt = <725000 725000 725000>;
+					};
+				};
+			};
+
+			vcp: remoteproc@1ec24000 {
+				compatible = "mediatek,mt6878-vcp";
+				reg = <0x1ec24000 0x1000>,
+				      <0x1ec30000 0x1000>,
+				      <0x1ecfb000 0x5000>;
+				reg-names = "cfg", "core", "mbox";
+				interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 203 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 204 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 200 IRQ_TYPE_LEVEL_HIGH 0>;
+				interrupt-names = "mbox0", "mbox1", "mbox2",
+						  "mbox3", "mbox4", "wdt";
+				clocks = <&topckgen CLK_TOP_MMUP_SEL>,
+					 <&topckgen CLK_TOP_MAINPLL_D3>,
+					 <&topckgen CLK_TOP_TCK_26M_MX9>;
+				clock-names = "sel", "main", "26m";
+				iommus = <&disp_iommu 0x2a1>;
+				power-domains = <&spm MT6878_POWER_DOMAIN_MM_PROC>;
+			};
+		};
+
 		/*
 		 * Display M4U (IOMMU). Added ONLY so the GCE/CMDQ can fetch its
 		 * command buffer through a translating domain (the buffer is
@@ -1358,8 +1485,8 @@
 				};
 
 				/*
-				 * DISP and MM_PROC sit below MM_INFRA, which only the
-				 * hardware voter can switch.
+				 * These sit below MM_INFRA, which only the hardware
+				 * voter can switch.
 				 */
 				power-domain@MT6878_POWER_DOMAIN_DISP {
 					reg = <MT6878_POWER_DOMAIN_DISP>;
@@ -1410,8 +1537,29 @@
 					};
 				};
 
+				power-domain@MT6878_POWER_DOMAIN_VDEC {
+					reg = <MT6878_POWER_DOMAIN_VDEC>;
+					clocks = <&topckgen CLK_TOP_VDEC_SEL>,
+						 <&vdecsys CLK_VDE2_LARB_CKEN>;
+					clock-names = "vdec", "vdec-0";
+					mediatek,infracfg = <&infracfg_ao>;
+					power-domains = <&hwv_spm MT6878_HWV_POWER_DOMAIN_MM_INFRA>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT6878_POWER_DOMAIN_VENC {
+					reg = <MT6878_POWER_DOMAIN_VENC>;
+					clocks = <&topckgen CLK_TOP_VENC_SEL>;
+					clock-names = "venc";
+					mediatek,infracfg = <&infracfg_ao>;
+					power-domains = <&hwv_spm MT6878_HWV_POWER_DOMAIN_MM_INFRA>;
+					#power-domain-cells = <0>;
+				};
+
 				power-domain@MT6878_POWER_DOMAIN_MM_PROC {
 					reg = <MT6878_POWER_DOMAIN_MM_PROC>;
+					clocks = <&topckgen CLK_TOP_MMUP_SEL>;
+					clock-names = "mmup";
 					mediatek,infracfg-nao = <&vlpcfg>;
 					power-domains = <&hwv_spm MT6878_HWV_POWER_DOMAIN_MM_INFRA>;
 					#power-domain-cells = <0>;
@@ -1456,14 +1604,69 @@
 
 		watchdog: watchdog@1c00a000 {
 			compatible = "mediatek,mt6878-wdt",
-				     "mediatek,mt6589-wdt";
+				     "mediatek,mt6589-wdt",
+				     "syscon", "simple-mfd";
 			reg = <0x1c00a000 0x100>;
 			#reset-cells = <1>;
+
+			/*
+			 * There is a recovery mode (2) as well, but in it the
+			 * boot loader leaves out firmware of modem and
+			 * connectivity: keep it for the Android recovery.
+			 */
+			reboot-mode {
+				compatible = "syscon-reboot-mode";
+				offset = <0x24>;
+				mask = <0xf>;
+				mode-bootloader = <0x3>;
+			};
 		};
 
 		vlpcfg: syscon@1c00c000 {
 			compatible = "mediatek,mt6878-vlpcfg", "syscon";
 			reg = <0x1c00c000 0x1000>;
+		};
+
+		dvfsrc: system-controller@1c00f000 {
+			compatible = "mediatek,mt6878-dvfsrc";
+			reg = <0x1c00f000 0x1000>;
+			/* Its mux is nobody's here, both parents have 26 MHz */
+			clocks = <&clk26m>;
+			/*
+			 * Vcore starts at 600 mV, so take the bootloader's
+			 * choice away from the clocks that depend on it:
+			 * 364 MHz for the display at up to 120 Hz and for the
+			 * multimedia bus, 416 MHz for the camera and 250 MHz
+			 * for the video encoder.
+			 */
+			assigned-clocks = <&topckgen CLK_TOP_DISP0_SEL>,
+					  <&topckgen CLK_TOP_MMINFRA_SEL>,
+					  <&topckgen CLK_TOP_CAM_SEL>,
+					  <&topckgen CLK_TOP_VENC_SEL>;
+			assigned-clock-parents = <&topckgen CLK_TOP_MAINPLL_D6>,
+						 <&topckgen CLK_TOP_MAINPLL_D6>,
+						 <&topckgen CLK_TOP_UNIVPLL_D6>,
+						 <&topckgen CLK_TOP_UNIVPLL_D5_D2>;
+			status = "disabled";
+
+			regulators {
+				compatible = "mediatek,mt6878-dvfsrc-regulator",
+					     "mediatek,mt6873-dvfsrc-regulator";
+
+				dvfsrc_vcore: dvfsrc-vcore {
+					regulator-name = "dvfsrc-vcore";
+					/* 575 mV is too low for the clocks above */
+					regulator-min-microvolt = <600000>;
+					regulator-max-microvolt = <725000>;
+					regulator-always-on;
+				};
+			};
+
+			emi_icc: interconnect {
+				compatible = "mediatek,mt6878-emi",
+					     "mediatek,mt8195-emi";
+				#interconnect-cells = <1>;
+			};
 		};
 	};
 

@@ -118,8 +118,10 @@
 	gnss: gps@18c00000 {
 		compatible = "mediatek,mt6878-gps";
 		reg = <0x0 0x18c00000 0x0 0x100000>,
-		      <0x0 0x18000000 0x0 0x100000>;
-		reg-names = "conn_gps", "conn_infra";
+		      <0x0 0x18000000 0x0 0x100000>,
+		      <0x0 0x1c000000 0x0 0x4>,
+		      <0x0 0x1c013060 0x0 0x4>;
+		reg-names = "conn_gps", "conn_infra", "md_status", "tia2_rc_sel";
 		/* link0 data, link0 nodata, link0 mcub, link1 data,
 		 * link1 nodata, link1 mcub, dma (index order matters)
 		 */

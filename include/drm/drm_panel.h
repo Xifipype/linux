@@ -34,6 +34,7 @@ struct backlight_device;
 struct dentry;
 struct device_node;
 struct drm_connector;
+struct drm_display_mode;
 struct drm_panel_follower;
 struct drm_panel;
 struct display_timing;
@@ -137,6 +138,44 @@ struct drm_panel_funcs {
 	 */
 	int (*get_timings)(struct drm_panel *panel, unsigned int num_timings,
 			   struct display_timing *timings);
+
+	/**
+	 * @set_mode:
+	 *
+	 * Switch the running panel to another one of its modes. The host calls
+	 * this between two frames, while no pixels are sent, and continues with
+	 * the timing of the new mode. If this fails the panel has to stay in
+	 * its current mode.
+	 *
+	 * This function is optional. Without it the panel is turned off and on
+	 * again to change the mode.
+	 */
+	int (*set_mode)(struct drm_panel *panel,
+			const struct drm_display_mode *mode);
+
+	/**
+	 * @get_idle_mode:
+	 *
+	 * Return the mode that shows a picture which does not change with the
+	 * least power, or NULL if the panel should stay in its current mode.
+	 * The host switches with @set_mode.
+	 *
+	 * This function is optional.
+	 */
+	const struct drm_display_mode *
+	(*get_idle_mode)(struct drm_panel *panel);
+
+	/**
+	 * @check:
+	 *
+	 * Check whether the running panel still works, for example after an
+	 * electrostatic discharge. The host calls this every few seconds.
+	 * Return 0 if the panel is fine, 1 if it cannot be checked at the
+	 * moment, or a negative error code if it needs a power cycle.
+	 *
+	 * This function is optional.
+	 */
+	int (*check)(struct drm_panel *panel);
 
 	/**
 	 * @debugfs_init:

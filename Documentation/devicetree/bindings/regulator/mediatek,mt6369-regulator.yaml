@@ -11,8 +11,9 @@ maintainers:
 
 description:
   The MT6369 is an SPMI companion PMIC. This binding covers the LDO
-  regulators that feed the connectivity subsystem (vcn33-1, vcn33-2, vant18)
-  and the SD card slot (vmch, vmc); other outputs are not described.
+  regulators that feed the connectivity subsystem (vcn33-1, vcn33-2, vant18),
+  the SD card slot (vmch, vmc) and the fingerprint sensor (vfp); other outputs
+  are not described.
 
 properties:
   compatible:
@@ -29,7 +30,7 @@ properties:
         type: object
         $ref: regulator.yaml#
         unevaluatedProperties: false
-      "^(vmch|vmc|vant18)$":
+      "^(vfp|vmch|vmc|vant18)$":
         type: object
         $ref: regulator.yaml#
         unevaluatedProperties: false

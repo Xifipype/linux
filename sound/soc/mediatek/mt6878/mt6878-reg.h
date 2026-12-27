@@ -122,7 +122,8 @@
  *   END_MSB  = 0x4d70 + n*0x30
  *   END      = 0x4d74 + n*0x30
  *   CON0     = 0x4d80 + n*0x30   (ON bit28, fs[12:8], mono bit4, hd[1:0])
- * Only VUL9 (the primary ADDA capture interface) is wired up so far.
+ * VUL9 is the primary ADDA capture interface, VUL1 records the sense signal of
+ * the speaker amplifier.
  */
 #define AFE_VUL_BLOCK_STRIDE		0x30
 #define AFE_VUL_BASE_MSB(n)		(0x4d60 + (n) * AFE_VUL_BLOCK_STRIDE)
@@ -174,6 +175,17 @@
 #define AFE_CONN_VUL9_CH2		0x2520
 #define I_ADDA_UL_CH1			16
 #define I_ADDA_UL_CH2			17
+
+/*
+ * The VUL1 memif reads from the output ports 20/21 (AFE_CONN020/021). ETDM_IN4
+ * is on the input ports 142/143, the "_4" sub-register. The "_1" sub-register
+ * takes the downlink memifs.
+ */
+#define AFE_CONN_VUL1_CH1_I2SIN4	0x2310
+#define AFE_CONN_VUL1_CH2_I2SIN4	0x2330
+#define AFE_CONN_VUL1_CH2_DL		0x2324
+#define I_I2SIN4_CH1			14
+#define I_I2SIN4_CH2			15
 
 /* ---- ADDA (internal PMIC-codec link) downlink / uplink ---- */
 #define AFE_ADDA_DL_SRC2_CON0		0x04d0	/* rate<<24 | 0xc1800 | enable(bit1) */
@@ -344,6 +356,9 @@
 #define ETDM_IN_CON3_FS_TIMING_MASK	0x1f
 #define ETDM_IN_CON4_RELATCH_EN_SFT	20
 #define ETDM_IN_CON4_RELATCH_EN_MASK	0x1f
+#define ETDM_IN_CON8_USE_AFIFO		BIT(8)
+#define ETDM_IN_CON8_AFIFO_MODE		GENMASK(4, 0)
+#define ETDM_IN_CON9_ALMOST_END		GENMASK(9, 0)
 #define ETDM_IN_CON9_OUT2LATCH_SFT	10
 #define ETDM_IN_CON9_OUT2LATCH_MASK	0x1f
 
@@ -400,5 +415,16 @@
 #define I_PCM_1_CAP_CH1			4
 #define AFE_CONN_PCM_1_PB_CH1		0x2d40
 #define AFE_CONN_PCM_1_PB_CH2		0x2d60
+
+/*
+ * The same link from and to memory: DL2 into the PCM 1 playback ports, the PCM 1
+ * capture port into the output ports 26/27 that the VUL4 memif reads.
+ */
+#define AFE_CONN_PCM_1_PB_CH1_DL	0x2d44
+#define AFE_CONN_PCM_1_PB_CH2_DL	0x2d64
+#define I_DL2_CH1			4
+#define I_DL2_CH2			5
+#define AFE_CONN_VUL4_CH1_PCM		0x23d0
+#define AFE_CONN_VUL4_CH2_PCM		0x23f0
 
 #endif /* _MT6878_REG_H_ */

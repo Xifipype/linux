@@ -131,6 +131,7 @@
 #define SCP_SENSOR_TYPE_GEOMAG_ROTATION	20	/* fusion: geomagnetic rotation (no gyro) */
 #define SCP_SENSOR_TYPE_TILT		22	/* fusion: tilt-detector event */
 #define SCP_SENSOR_TYPE_WAKE		23	/* fusion: wake-gesture event */
+#define SCP_SENSOR_TYPE_PICK_UP		25	/* fusion: pick-up-gesture event */
 #define SCP_SENSOR_TYPE_DEV_ORIENT	27	/* fusion: device-orientation quadrant */
 #define SCP_SENSOR_TYPE_SAR		72
 
@@ -158,6 +159,8 @@
  * in which it stops acking mailbox traffic.
  */
 #define SCP_SENSOR_PERIOD_NS		100000000LL	/* 10 Hz */
+/* for the accelerometer and the gyroscope, in Hz */
+#define SCP_SENSOR_MAX_FREQ		200
 /* fused-filter convergence delay before a one-shot read */
 #define SCP_FUSION_SETTLE_MS		500
 
@@ -324,6 +327,7 @@ struct scp_mbox {
 	struct mt6878_scp *scp;
 	void __iomem *base;
 	int id;
+	int irq;
 };
 
 struct mt6878_scp {
@@ -351,6 +355,7 @@ struct mt6878_scp {
 	/* live DATA-ring drain */
 	struct work_struct drain;
 	u32 data_wp;
+	bool irq_wake;			/* an event may end the system sleep */
 
 	/* IIO devices, one per physical sensor (indexed by scp_sensor_table) */
 	struct scp_sensor *sensors;
@@ -388,8 +393,9 @@ struct scp_sensor {
 	u32 gain;
 	bool valid;
 	struct mutex en_lock;		/* guards users/enable transitions */
+	s64 period_ns;			/* set while there are no users */
 	unsigned int users;		/* on-demand enable refcount */
-	bool ev_on;			/* event delivery armed (event sensors) */
+	bool ev_on;			/* event delivery armed (event sensors, proximity) */
 };
 
 static struct scp_sensor *iio_to_sensor(struct iio_dev *indio)
@@ -399,6 +405,9 @@ static struct scp_sensor *iio_to_sensor(struct iio_dev *indio)
 
 static int scp_sensor_get(struct scp_sensor *s);
 static void scp_sensor_put(struct scp_sensor *s);
+static int scp_sensor_enable(struct mt6878_scp *scp, u8 type,
+			     s64 delay_ns, s64 latency_ns);
+static void scp_sensor_disable(struct mt6878_scp *scp, u8 type);
 
 /* A modified X/Y/Z tri(IIO_ACCEL/ANGL_VEL/MAGN) or a single-value channel. */
 #define SCP_AXIS_CHAN(_type, _mod, _idx) {			\
@@ -483,9 +492,18 @@ static const struct iio_chan_spec_ext_info scp_prox_ext_info[] = {
 	{ }
 };
 
+/* rising: something covers the sensor, falling: it is free again */
+static const struct iio_event_spec scp_prox_event = {
+	.type = IIO_EV_TYPE_THRESH,
+	.dir = IIO_EV_DIR_EITHER,
+	.mask_separate = BIT(IIO_EV_INFO_ENABLE),
+};
+
 static const struct iio_chan_spec scp_prox_channels[] = {
 	{
 		.type = IIO_PROXIMITY,
+		.event_spec = &scp_prox_event,
+		.num_event_specs = 1,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SAMP_FREQ),
 		.ext_info = scp_prox_ext_info,
@@ -623,7 +641,7 @@ static const struct iio_chan_spec scp_tilt_channels[] = {
 	},
 };
 
-/* wake-gesture: a one-shot trigger like significant-motion, as a rising gesture */
+/* wake and pick-up: one-shot triggers like significant-motion, as a rising gesture */
 static const struct iio_event_spec scp_wake_event = {
 	.type = IIO_EV_TYPE_GESTURE,
 	.dir = IIO_EV_DIR_RISING,
@@ -685,7 +703,8 @@ static const struct iio_chan_spec scp_wake_channels[] = {
  * near/far decision as a distance (0 or 5 cm), which inverts the IIO
  * convention that a higher reading means closer. Its raw sample is the
  * photodiode count (about 400 uncovered, rising past 1000 when covered),
- * which is what in_proximity_raw is meant to carry, so serve only that.
+ * which is what in_proximity_raw is meant to carry, so serve only that. The
+ * decision only comes when it changes, and is served as an event.
  */
 #define SCP_SENSOR_PROX(_t, _name, _ch) {			\
 	.type = _t, .name = _name, .channels = _ch,		\
@@ -718,6 +737,7 @@ static const struct scp_sensor_desc scp_sensor_table[] = {
 	SCP_EVENT(SCP_SENSOR_TYPE_SIGNIFICANT, "mtk-scp-significant-motion", scp_sigmotion_channels),
 	SCP_EVENT(SCP_SENSOR_TYPE_TILT,        "mtk-scp-tilt",              scp_tilt_channels),
 	SCP_EVENT(SCP_SENSOR_TYPE_WAKE,        "mtk-scp-wake-gesture",      scp_wake_channels),
+	SCP_EVENT(SCP_SENSOR_TYPE_PICK_UP,     "mtk-scp-pick-up",           scp_wake_channels),
 };
 
 #define SCP_NR_SENSORS ARRAY_SIZE(scp_sensor_table)
@@ -815,12 +835,42 @@ static int scp_read_raw_multi(struct iio_dev *indio,
 		*val_len = 2;
 		return IIO_VAL_FRACTIONAL;
 	case IIO_CHAN_INFO_SAMP_FREQ:
-		vals[0] = NSEC_PER_SEC / s->desc->period_ns;
+		vals[0] = NSEC_PER_SEC / READ_ONCE(s->period_ns);
 		*val_len = 1;
 		return IIO_VAL_INT;
 	default:
 		return -EINVAL;
 	}
+}
+
+static int scp_write_raw(struct iio_dev *indio,
+			 struct iio_chan_spec const *chan,
+			 int val, int val2, long mask)
+{
+	struct scp_sensor *s = iio_to_sensor(indio);
+
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
+		return -EINVAL;
+	switch (s->desc->type) {
+	case SCP_SENSOR_TYPE_ACCEL:
+	case SCP_SENSOR_TYPE_GYRO:
+	case SCP_SENSOR_TYPE_MAGN:
+	case SCP_SENSOR_TYPE_UNCAL_ACCEL:
+	case SCP_SENSOR_TYPE_UNCAL_GYRO:
+	case SCP_SENSOR_TYPE_UNCAL_MAGN:
+		break;
+	default:	/* the other sensors change slowly */
+		return -EINVAL;
+	}
+	if (val < 1 || val > SCP_SENSOR_MAX_FREQ || val2)
+		return -EINVAL;
+
+	guard(mutex)(&s->en_lock);
+	if (s->users)
+		return -EBUSY;
+	WRITE_ONCE(s->period_ns, NSEC_PER_SEC / val);
+
+	return 0;
 }
 
 /* event sensors arm/disarm through the on-demand enable path */
@@ -842,6 +892,19 @@ static int scp_write_event_config(struct iio_dev *indio,
 
 	if (state == s->ev_on)
 		return 0;
+	if (s->desc->raw_only) {
+		/* The readers turn the raw samples on and off on top of this */
+		mutex_lock(&s->en_lock);
+		ret = 0;
+		if (state && !s->users)
+			ret = scp_sensor_enable(s->scp, s->desc->type, s->period_ns, 0);
+		else if (!state && !s->users)
+			scp_sensor_disable(s->scp, s->desc->type);
+		if (!ret)
+			s->ev_on = state;
+		mutex_unlock(&s->en_lock);
+		return ret;
+	}
 	if (state) {
 		ret = scp_sensor_get(s);
 		if (ret)
@@ -855,6 +918,7 @@ static int scp_write_event_config(struct iio_dev *indio,
 
 static const struct iio_info scp_sensor_iio_info = {
 	.read_raw_multi = scp_read_raw_multi,
+	.write_raw = scp_write_raw,
 	.read_event_config = scp_read_event_config,
 	.write_event_config = scp_write_event_config,
 };
@@ -1207,7 +1271,10 @@ static int scp_sensor_start(struct scp_sensor *s)
 	struct mt6878_scp *scp = s->scp;
 	int ret;
 
-	ret = scp_sensor_enable(scp, s->desc->type, s->desc->period_ns, 0);
+	/* on already for the event of the proximity sensor, but without raw samples */
+	if (s->desc->raw_only && s->ev_on)
+		return scp_sensor_rawdata(scp, s->desc->type, true);
+	ret = scp_sensor_enable(scp, s->desc->type, s->period_ns, 0);
 	if (ret)
 		return ret;
 	/*
@@ -1216,7 +1283,7 @@ static int scp_sensor_start(struct scp_sensor *s)
 	 * (accel/gyro/mag), so we do not enable those from here.
 	 */
 	if (s->desc->fusion)
-		scp_sensor_config(scp, s->desc->type, s->desc->period_ns, 0);
+		scp_sensor_config(scp, s->desc->type, s->period_ns, 0);
 	if (s->desc->on_change || s->desc->raw)
 		scp_sensor_flush(scp, s->desc->type);
 	/* put a raw-mode sensor into raw streaming once it is enabled */
@@ -1235,7 +1302,9 @@ static void scp_sensor_stop(struct scp_sensor *s)
 	/* stop a fused sensor's pipeline first; DISABLE alone won't */
 	if (s->desc->fusion)
 		scp_sensor_config(s->scp, s->desc->type, 0, 0);
-	scp_sensor_disable(s->scp, s->desc->type);
+	/* the event of the proximity sensor needs it without the raw samples */
+	if (s->desc->event || !s->ev_on)
+		scp_sensor_disable(s->scp, s->desc->type);
 	spin_lock_irqsave(&s->lock, flags);
 	s->valid = false;	/* cached sample is stale once stopped */
 	spin_unlock_irqrestore(&s->lock, flags);
@@ -1309,6 +1378,20 @@ static void scp_drain_data_work(struct work_struct *work)
 		s = scp_find_sensor(scp, rec.sensor_type);
 		if (!s)
 			continue;
+
+		if (s->desc->raw_only && s->ev_on &&
+		    rec.action == SCP_SENSOR_ACTION_DATA) {
+			/* near is 0 cm, far is 5 cm */
+			enum iio_event_direction dir = rec.value[0] ?
+				IIO_EV_DIR_FALLING : IIO_EV_DIR_RISING;
+
+			iio_push_event(s->indio,
+				       IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 0,
+							    IIO_EV_TYPE_THRESH,
+							    dir),
+				       rec.timestamp);
+			continue;
+		}
 
 		/*
 		 * Processed samples arrive as DATA_ACTION (action 0). A raw-mode
@@ -1561,6 +1644,7 @@ static int mt6878_scp_request_mbox(struct platform_device *pdev,
 				       dev_name(dev), &scp->mbox[i]);
 		if (ret)
 			return dev_err_probe(dev, ret, "request %s irq\n", name);
+		scp->mbox[i].irq = irq;
 	}
 
 	/* IPC doorbells (optional, masked on first fire) */
@@ -1657,6 +1741,7 @@ static int mt6878_scp_probe(struct platform_device *pdev)
 		s->scp = scp;
 		s->desc = &scp_sensor_table[i];
 		s->gain = s->desc->default_gain;
+		s->period_ns = s->desc->period_ns;
 		spin_lock_init(&s->lock);
 		mutex_init(&s->en_lock);
 
@@ -1712,7 +1797,7 @@ static void mt6878_scp_remove(struct platform_device *pdev)
 
 	if (atomic_read(&scp->sensor_ready))
 		for (i = 0; i < SCP_NR_SENSORS; i++)
-			if (scp->sensors[i].users)
+			if (scp->sensors[i].users || scp->sensors[i].ev_on)
 				scp_sensor_disable(scp,
 						   scp->sensors[i].desc->type);
 	cancel_work_sync(&scp->sensor_init);
@@ -1726,14 +1811,16 @@ static void mt6878_scp_remove(struct platform_device *pdev)
 }
 
 /*
- * None of the sensors is a wake-up source, but every sample a streaming one
- * delivers raises the SCP IPC request to the SPM, which then wakes the whole
- * system: stop them for the system sleep and start them again afterwards. The
- * users keep their references, so the sensors are invisible to them.
+ * Every sample a streaming sensor delivers raises the SCP IPC request to the
+ * SPM, which then wakes the whole system: stop them for the system sleep and
+ * start them again afterwards. The users keep their references, so this is
+ * invisible to them. Event sensors only report what they are armed for. They
+ * go on, and wake the system, as does the proximity sensor if its event is on.
  */
 static int mt6878_scp_suspend(struct device *dev)
 {
 	struct mt6878_scp *scp = dev_get_drvdata(dev);
+	bool armed = false;
 	int i;
 
 	if (!atomic_read(&scp->sensor_ready))
@@ -1743,11 +1830,15 @@ static int mt6878_scp_suspend(struct device *dev)
 		struct scp_sensor *s = &scp->sensors[i];
 
 		mutex_lock(&s->en_lock);
-		if (s->users)
+		if (s->ev_on)
+			armed = true;
+		if (s->users && !s->desc->event)
 			scp_sensor_stop(s);
 		mutex_unlock(&s->en_lock);
 	}
 	flush_work(&scp->drain);
+	if (armed && !enable_irq_wake(scp->mbox[SCP_SENSOR_MBOX].irq))
+		scp->irq_wake = true;
 	return 0;
 }
 
@@ -1759,11 +1850,15 @@ static int mt6878_scp_resume(struct device *dev)
 	if (!atomic_read(&scp->sensor_ready))
 		return 0;
 
+	if (scp->irq_wake)
+		disable_irq_wake(scp->mbox[SCP_SENSOR_MBOX].irq);
+	scp->irq_wake = false;
+
 	for (i = 0; i < SCP_NR_SENSORS; i++) {
 		struct scp_sensor *s = &scp->sensors[i];
 
 		mutex_lock(&s->en_lock);
-		if (s->users) {
+		if (s->users && !s->desc->event) {
 			ret = scp_sensor_start(s);
 			if (ret)
 				dev_warn(dev, "cannot restart %s: %d\n",

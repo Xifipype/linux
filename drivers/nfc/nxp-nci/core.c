@@ -132,9 +132,36 @@ static const struct nci_ops nxp_nci_ops = {
 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
 };
 
+static int nxp_nci_thn31_init(struct nci_dev *ndev)
+{
+	int r;
+
+	/*
+	 * After power-on the THN31 waits in its bootloader, which answers the
+	 * first CORE_RESET_CMD with status 0xfe and starts the firmware. That
+	 * may send a CORE_RESET_NTF of its own, let it pass. The NCI core
+	 * resets the chip again and notices if the firmware does not run.
+	 */
+	r = nci_core_reset(ndev);
+	if (r == -ETIMEDOUT || r == -ERESTARTSYS)
+		return r;
+
+	msleep(20);
+
+	return 0;
+}
+
+static const struct nci_ops nxp_nci_thn31_ops = {
+	.init = nxp_nci_thn31_init,
+	.open = nxp_nci_open,
+	.close = nxp_nci_close,
+	.send = nxp_nci_send,
+	.keep_config = true,
+};
+
 int nxp_nci_probe(void *phy_id, struct device *pdev,
 		  const struct nxp_nci_phy_ops *phy_ops,
-		  unsigned int max_payload,
+		  unsigned int max_payload, bool thn31,
 		  struct nci_dev **ndev)
 {
 	struct nxp_nci_info *info;
@@ -160,7 +187,10 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
 
 	info->mode = NXP_NCI_MODE_COLD;
 
-	info->ndev = nci_allocate_device(&nxp_nci_ops, NXP_NCI_NFC_PROTOCOLS,
+	/* The vendor's software does not use NFC-DEP with the THN31 */
+	info->ndev = nci_allocate_device(thn31 ? &nxp_nci_thn31_ops : &nxp_nci_ops,
+					 thn31 ? NXP_NCI_NFC_PROTOCOLS & ~NFC_PROTO_NFC_DEP_MASK :
+						 NXP_NCI_NFC_PROTOCOLS,
 					 NXP_NCI_HDR_LEN, 0);
 	if (!info->ndev)
 		return -ENOMEM;

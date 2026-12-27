@@ -1582,10 +1582,11 @@ static const struct mtk_mux top_muxes[] = {
 		dpmaif_main_parents/* parent */, CLK_CFG_11, CLK_CFG_11_SET,
 		CLK_CFG_11_CLR/* set parent */, 16/* lsb */, 3/* width */,
 		CLK_CFG_UPDATE1/* upd ofs */, TOP_MUX_DPMAIF_MAIN_SHIFT/* upd shift */),
-	MUX_CLR_SET_UPD(CLK_TOP_VENC_SEL/* dts */, "venc_sel",
-		venc_parents/* parent */, CLK_CFG_11, CLK_CFG_11_SET,
-		CLK_CFG_11_CLR/* set parent */, 24/* lsb */, 4/* width */,
-		CLK_CFG_UPDATE1/* upd ofs */, TOP_MUX_VENC_SHIFT/* upd shift */),
+	/* choose between the parents, never change a PLL for it */
+	GATE_CLR_SET_UPD_FLAGS(CLK_TOP_VENC_SEL, "venc_sel", venc_parents,
+			       CLK_CFG_11, CLK_CFG_11_SET, CLK_CFG_11_CLR,
+			       24, 4, 0, CLK_CFG_UPDATE1, TOP_MUX_VENC_SHIFT,
+			       0, mtk_mux_clr_set_upd_ops),
 	/* CLK_CFG_12 */
 	MUX_CLR_SET_UPD(CLK_TOP_VDEC_SEL/* dts */, "vdec_sel",
 		vdec_parents/* parent */, CLK_CFG_12, CLK_CFG_12_SET,
@@ -1767,6 +1768,7 @@ static const struct mtk_clk_desc topck_desc = {
 	.num_mux_clks = ARRAY_SIZE(top_muxes),
 	.composite_clks = top_aud_divs,
 	.num_composite_clks = ARRAY_SIZE(top_aud_divs),
+	.num_ids = CLK_TOP_NR_CLK,
 };
 
 static const struct of_device_id of_match_clk_mt6878_ck[] = {
@@ -1792,8 +1794,8 @@ static int clk_mt6878_topck_probe(struct platform_device *pdev)
 	 * instead; do it here, before anything has a reference on the mux.
 	 */
 	clk_data = platform_get_drvdata(pdev);
-	clk_hw_set_parent(clk_data->hws[CLK_TOP_I2C_SEL],
-			  clk_data->hws[CLK_TOP_MAINPLL_D4_D4]);
+	clk_set_parent(clk_data->hws[CLK_TOP_I2C_SEL]->clk,
+		       clk_data->hws[CLK_TOP_MAINPLL_D4_D4]->clk);
 
 	return 0;
 }

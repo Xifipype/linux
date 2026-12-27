@@ -138,7 +138,7 @@ static const struct regmap_range et5924a_readable_ranges[] = {
 };
 
 static const struct regmap_range et5924a_volatile_ranges[] = {
-	regmap_reg_range(ET5924A_ILIMIT, ET5924A_ILMIT_COAR),
+	regmap_reg_range(ET5924A_CHIPID, ET5924A_ILMIT_COAR),
 };
 
 static const struct regmap_access_table et5924a_writeable_table = {
@@ -205,7 +205,10 @@ static int et5924a_detect_chip(struct et5924a *et5924a)
 	ret = regmap_read(et5924a->regmap, ET5924A_CHIPID, &device_id);
 	if (ret == 0 && (device_id == DEVICE_ID_DIO8016 || device_id == DEVICE_ID_ET5924A)) {
 		dev_info(et5924a->dev, "DIO8016/ET5924A detected (ID: 0x%02X)\n", device_id);
-		return 0;
+		if (device_id == DEVICE_ID_ET5924A)
+			return 0;
+		/* discharge the outputs when they are off */
+		return regmap_write(et5924a->regmap, ET5924A_RDIS, 0x0f);
 	}
 
 	dev_err(et5924a->dev, "Failed to detect ET5924A/DIO8016 (ret=%d, id=0x%02X)\n",

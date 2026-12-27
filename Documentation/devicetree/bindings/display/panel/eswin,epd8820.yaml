@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/eswin,epd8820.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: EPD8820 based DSI display panel
+
+maintainers:
+  - Dennis <39258692+realThirdpartycookie@users.noreply.github.com>
+
+description:
+  1080x2392 AMOLED panel with an EPD8820 controller, BOE glass and DSC,
+  driven in video mode.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: eswin,epd8820-boe
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  vddi-en-gpios:
+    maxItems: 1
+    description: Enables the 1.8 V I/O supply
+
+  dvdd-en-gpios:
+    maxItems: 1
+    description: Enables the digital core supply
+
+  vci-en-gpios:
+    maxItems: 1
+    description: Enables the 3 V analog supply
+
+  port: true
+
+  "#cooling-cells":
+    const: 2
+    description: States of the brightness limit
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - vddi-en-gpios
+  - dvdd-en-gpios
+  - vci-en-gpios
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "eswin,epd8820-boe";
+            reg = <0>;
+            reset-gpios = <&pio 90 GPIO_ACTIVE_LOW>;
+            vddi-en-gpios = <&pio 32 GPIO_ACTIVE_HIGH>;
+            dvdd-en-gpios = <&pio 193 GPIO_ACTIVE_HIGH>;
+            vci-en-gpios = <&pio 194 GPIO_ACTIVE_HIGH>;
+
+            #cooling-cells = <2>;
+
+            port {
+                endpoint {
+                    remote-endpoint = <&dsi0_out>;
+                };
+            };
+        };
+    };
+
+...

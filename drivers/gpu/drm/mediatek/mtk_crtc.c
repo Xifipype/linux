@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/interconnect.h>
 #include <linux/mailbox_controller.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
@@ -67,6 +68,8 @@ struct mtk_crtc {
 
 	struct device			*mmsys_dev;
 	struct device			*dma_dev;
+	struct icc_path			*icc_path;
+	u32				bandwidth;	/* of the last commit */
 	struct mtk_mutex		*mutex;
 	unsigned int			ddp_comp_nr;
 	unsigned int			num_conn_routes;
@@ -351,6 +354,19 @@ ddp_cmdq_cb_out:
 }
 #endif
 
+/*
+ * What the planes read from the DRAM within a line, in kBps. They have at most
+ * 4 bytes per pixel, and count as wide as the screen. The real time clients of
+ * the display get 88 % of what the DRAM can do.
+ */
+static u32 mtk_crtc_bandwidth(const struct drm_crtc_state *state)
+{
+	const struct drm_display_mode *mode = &state->adjusted_mode;
+
+	return mul_u64_u32_div(mode->clock * 4 * hweight32(state->plane_mask),
+			       mode->hdisplay * 100, mode->htotal * 88);
+}
+
 static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
@@ -391,10 +407,13 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	 * as it runs.
 	 */
 	mtk_lpm_bus_hold();
+	mtk_crtc->bandwidth = mtk_crtc_bandwidth(crtc->state);
+	icc_set_bw(mtk_crtc->icc_path, mtk_crtc->bandwidth, 0);
 
 	ret = pm_runtime_resume_and_get(crtc->dev->dev);
 	if (ret < 0) {
 		drm_err(dev, "Failed to enable power domain: %d\n", ret);
+		icc_set_bw(mtk_crtc->icc_path, 0, 0);
 		mtk_lpm_bus_release();
 		return ret;
 	}
@@ -467,6 +486,7 @@ err_mutex_unprepare:
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 err_pm_runtime_put:
 	pm_runtime_put(crtc->dev->dev);
+	icc_set_bw(mtk_crtc->icc_path, 0, 0);
 	mtk_lpm_bus_release();
 	return ret;
 }
@@ -505,6 +525,7 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 
 	pm_runtime_put(drm->dev);
+	icc_set_bw(mtk_crtc->icc_path, 0, 0);
 	mtk_lpm_bus_release();
 
 	if (crtc->state->event && !crtc->state->active) {
@@ -962,6 +983,24 @@ disable:
 	mtk_crtc->enabled = false;
 }
 
+static int mtk_crtc_atomic_check(struct drm_crtc *crtc,
+				 struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old_state = drm_atomic_get_old_crtc_state(state, crtc);
+	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+
+	/* The output can change the blanking, and so the refresh rate, on the fly */
+	if (new_state->mode_changed && !new_state->connectors_changed &&
+	    old_state->active && new_state->active &&
+	    old_state->adjusted_mode.hdisplay == new_state->adjusted_mode.hdisplay &&
+	    old_state->adjusted_mode.vdisplay == new_state->adjusted_mode.vdisplay &&
+	    mtk_ddp_comp_can_set_mode(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]))
+		new_state->mode_changed = false;
+
+	return 0;
+}
+
 static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
@@ -991,14 +1030,27 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	u32 bandwidth;
 	int i;
 
-	if (crtc->state->color_mgmt_changed)
+	/* The old planes and the old mode are there until the next vblank */
+	if (crtc->state->active) {
+		bandwidth = mtk_crtc_bandwidth(crtc->state);
+		icc_set_bw(mtk_crtc->icc_path, max(bandwidth, mtk_crtc->bandwidth), 0);
+		mtk_crtc->bandwidth = bandwidth;
+	}
+
+	/* The registers are lost while the components are off */
+	if (crtc->state->color_mgmt_changed || drm_atomic_crtc_needs_modeset(crtc->state))
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
 			mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
 		}
 	mtk_crtc_update_config(mtk_crtc, !!mtk_crtc->event);
+
+	if (crtc->state->active)
+		mtk_ddp_comp_set_mode(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1],
+				      &crtc->state->adjusted_mode);
 }
 
 static const struct drm_crtc_funcs mtk_crtc_funcs = {
@@ -1016,6 +1068,7 @@ static const struct drm_crtc_helper_funcs mtk_crtc_helper_funcs = {
 	.mode_fixup	= mtk_crtc_mode_fixup,
 	.mode_set_nofb	= mtk_crtc_mode_set_nofb,
 	.mode_valid	= mtk_crtc_mode_valid,
+	.atomic_check	= mtk_crtc_atomic_check,
 	.atomic_begin	= mtk_crtc_atomic_begin,
 	.atomic_flush	= mtk_crtc_atomic_flush,
 	.atomic_enable	= mtk_crtc_atomic_enable,
@@ -1176,6 +1229,11 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 
 	mtk_crtc->ddp_comp_nr = path_len;
 	mtk_crtc->mmsys_dev = priv->mmsys_dev;
+
+	mtk_crtc->icc_path = devm_of_icc_get(priv->ddp_comp[path[0]].dev, NULL);
+	if (IS_ERR(mtk_crtc->icc_path))
+		return dev_err_probe(dev, PTR_ERR(mtk_crtc->icc_path),
+				     "Failed to get DRAM path\n");
 
 	mtk_crtc->mutex = mtk_mutex_get(priv->mutex_dev);
 	if (IS_ERR(mtk_crtc->mutex)) {

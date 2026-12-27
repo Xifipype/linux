@@ -2,8 +2,11 @@
 /*
  * FocalTech FT3683G SPI touchscreen driver for Nothing Phone (3a) Lite.
  * Uses the FocalTech SPI v2 framed protocol with Kermit CRC-16 verification.
+ *
+ * The controller runs from its own flash, the driver loads no firmware.
  */
 
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
@@ -14,10 +17,13 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm.h>
+#include <linux/power_supply.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/platform_data/spi-mt65xx.h>
 #include <linux/spi/spi.h>
+#include <drm/drm_panel.h>
 
 #define FTS_SPI_RETRY_COUNT		3
 #define FTS_CS_HIGH_DELAY_US		150
@@ -29,12 +35,22 @@
 #define FTS_CMD_READ_CRC		(0x80 | 0x20)
 
 #define FTS_REG_TOUCH_DATA		0x01
+#define FTS_REG_CHARGER_MODE		0x8B
 #define FTS_REG_CHIP_ID_H		0xA3
 #define FTS_REG_CHIP_ID_L		0x9F
 #define FTS_REG_POWER_MODE		0xA5
 #define FTS_POWER_MODE_SLEEP		0x03
 #define FTS_REG_FW_VER			0xA6
 #define FTS_REG_VENDOR_ID		0xA8
+#define FTS_REG_PRE_RESET		0xB6
+#define FTS_REG_FINGER_EN		0xCF
+#define FTS_FINGER_EN			0x02
+#define FTS_REG_GESTURE_EN		0xD0
+#define FTS_REG_GESTURE_ID		0xD3
+#define FTS_GESTURE_DOUBLE_TAP		0x24
+#define FTS_REG_FINGER_DATA		0xE1
+#define FTS_FINGER_DATA_LEN		9
+#define FTS_FINGER_EVENT		0x26
 
 #define FT3683G_CHIP_ID_H		0x56
 #define FT3683G_CHIP_ID_L		0x72
@@ -47,24 +63,33 @@
 #define FTS_TOUCH_ETYPE_DEFAULT		0x00
 #define FTS_TOUCH_ETYPE_V2		0x02
 
-#define FTS_FLAG_DOWN			0x00
-#define FTS_FLAG_UP			0x01
-#define FTS_FLAG_CONTACT		0x02
+/* 0: down, 1: up, 2: contact, 3: none */
+#define FTS_FLAG_UP			BIT(6)
 
 struct ft3683g_ts {
 	struct spi_device *spi;
 	struct mtk_chip_config mtk_cfg;
 	struct input_dev *input;
+	struct input_dev *finger_input;
 	struct touchscreen_properties prop;
 	struct regulator *vdd;
 	struct gpio_desc *dvdd_gpio;
 	struct gpio_desc *reset_gpio;
-	struct mutex bus_lock;
+	struct mutex bus_lock;	/* protects tx_buf and rx_buf */
 	u8 *tx_buf;
 	u8 *rx_buf;
 	u8 *touch_buf;
 	u32 max_touches;
-	unsigned long active_slots;
+	struct drm_panel_follower follower;
+	struct work_struct wake_work;
+	struct notifier_block psy_nb;
+	struct work_struct charger_work;
+	struct mutex state_lock;	/* protects the states below */
+	bool charger;
+	bool asleep;
+	bool gesture;		/* asleep, but still looks for gestures */
+	bool finger;		/* looks for a finger on the fingerprint sensor */
+	bool finger_down;
 };
 
 static u16 ft3683g_crc_kermit(const u8 *data, size_t len)
@@ -201,160 +226,346 @@ static int ft3683g_write_reg(struct ft3683g_ts *ts, u8 reg, u8 val)
 	return ft3683g_write(ts, buf, sizeof(buf));
 }
 
-static void ft3683g_reset(struct ft3683g_ts *ts, unsigned int wait_ms)
+/* The firmware has to know before its reset line is asserted */
+static void ft3683g_assert_reset(struct ft3683g_ts *ts)
 {
-	if (!ts->reset_gpio)
-		return;
+	ft3683g_write_reg(ts, FTS_REG_PRE_RESET, 1);
+	msleep(20);
+	gpiod_set_value_cansleep(ts->reset_gpio, 1);
+	usleep_range(2000, 3000);
+}
+
+static int ft3683g_power_on(struct ft3683g_ts *ts, unsigned int boot_ms)
+{
+	int ret;
 
 	gpiod_set_value_cansleep(ts->reset_gpio, 1);
 	usleep_range(2000, 3000);
+
+	ret = regulator_enable(ts->vdd);
+	if (ret)
+		return ret;
+
+	gpiod_set_value_cansleep(ts->dvdd_gpio, 1);
+	usleep_range(2000, 3000);
 	gpiod_set_value_cansleep(ts->reset_gpio, 0);
-	if (wait_ms)
-		msleep(wait_ms);
+	msleep(boot_ms);
+	return 0;
 }
 
-static void ft3683g_release_all(struct ft3683g_ts *ts)
+static void ft3683g_power_off(struct ft3683g_ts *ts)
 {
-	unsigned int i;
+	ft3683g_write_reg(ts, FTS_REG_POWER_MODE, FTS_POWER_MODE_SLEEP);
+	ft3683g_assert_reset(ts);
+	regulator_disable(ts->vdd);
+	gpiod_set_value_cansleep(ts->dvdd_gpio, 0);
+}
 
-	for (i = 0; i < ts->max_touches; i++) {
-		input_mt_slot(ts->input, i);
-		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+static void ft3683g_stop(void *data)
+{
+	struct ft3683g_ts *ts = data;
+
+	if (ts->gesture)
+		disable_irq_wake(ts->spi->irq);
+	if (!ts->asleep || ts->gesture)
+		ft3683g_power_off(ts);
+}
+
+static int ft3683g_set_mode(struct ft3683g_ts *ts, u8 reg, u8 mode)
+{
+	u8 val;
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		ft3683g_write_reg(ts, reg, mode);
+		usleep_range(1000, 2000);
+		if (!ft3683g_read_reg(ts, reg, &val) && val == mode)
+			return 0;
 	}
-	input_report_key(ts->input, BTN_TOUCH, 0);
-	input_sync(ts->input);
-	ts->active_slots = 0;
+
+	return -EIO;
 }
 
-static void ft3683g_report_v1(struct ft3683g_ts *ts, const u8 *buf)
+/* Only the double tap and a finger on the fingerprint sensor may wake */
+static int ft3683g_gesture_mode(struct ft3683g_ts *ts)
 {
-	unsigned int finger_num = buf[1] & 0x0f;
-	unsigned long down_slots = 0;
+	bool tap = device_may_wakeup(&ts->spi->dev);
+	const u8 mask[][2] = {
+		{ 0xD1, tap ? BIT(FTS_GESTURE_DOUBLE_TAP - 0x20) : 0 },
+		{ 0xD2, 0 }, { 0xD5, 0 }, { 0xD6, 0 }, { 0xD7, 0 }, { 0xD8, 0 },
+	};
+	int i;
+
+	ts->finger = device_may_wakeup(&ts->finger_input->dev) &&
+		     !ft3683g_set_mode(ts, FTS_REG_FINGER_EN, FTS_FINGER_EN);
+	if (!tap && !ts->finger)
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(mask); i++)
+		ft3683g_write(ts, mask[i], sizeof(mask[i]));
+
+	return ft3683g_set_mode(ts, FTS_REG_GESTURE_EN, 1);
+}
+
+/* Slots which were not reported since the last sync are released */
+static void ft3683g_sync(struct ft3683g_ts *ts)
+{
+	input_mt_sync_frame(ts->input);
+	input_sync(ts->input);
+}
+
+static void ft3683g_report(struct ft3683g_ts *ts, const u8 *buf)
+{
+	bool v2 = buf[1] >> 4 == FTS_TOUCH_ETYPE_V2;
+	size_t len = v2 ? FTS_ONE_TCH_LEN_V2 : FTS_ONE_TCH_LEN_V1;
+	unsigned int num = buf[1] & 0x0f;
+	unsigned int points = v2 ? num : ts->max_touches;
+	const u8 *p = buf + (v2 ? 4 : 2);
 	unsigned int i;
 
-	if (finger_num > ts->max_touches)
+	if (num > ts->max_touches)
 		return;
 
-	for (i = 0; i < ts->max_touches; i++) {
-		size_t base = FTS_ONE_TCH_LEN_V1 * i + 2;
-		u8 id = buf[base + 2] >> 4;
-		u8 flag = buf[base] >> 6;
-		bool down = (flag == FTS_FLAG_DOWN || flag == FTS_FLAG_CONTACT);
-		u16 x, y;
-		u8 area;
-
-		if (id >= ts->max_touches)
+	/* Look at the whole frame first, a broken one is dropped */
+	for (i = 0; i < points; i++) {
+		if (p[i * len + 2] >> 4 >= ts->max_touches) {
+			if (v2)
+				return;
 			break;
-
-		input_mt_slot(ts->input, id);
-		if (down) {
-			x = ((buf[base] & 0x0f) << 8) | buf[base + 1];
-			y = ((buf[base + 2] & 0x0f) << 8) | buf[base + 3];
-			area = buf[base + 5] ?: 9;
-
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-			touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
-			input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, area);
-			input_report_abs(ts->input, ABS_MT_TOUCH_MINOR, area);
-			down_slots |= BIT(id);
-		} else {
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
 		}
+		if (!num && !(p[i * len] & FTS_FLAG_UP))
+			return;
+	}
+	points = i;
+	if (!points)
+		return;
+
+	for (i = 0; i < points; i++, p += len) {
+		bool down = !(p[0] & FTS_FLAG_UP);
+
+		input_mt_slot(ts->input, p[2] >> 4);
+		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, down);
+		if (!down)
+			continue;
+
+		touchscreen_report_pos(ts->input, &ts->prop,
+				       (p[0] & 0x0f) << 8 | p[1],
+				       (p[2] & 0x0f) << 8 | p[3], true);
+		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, p[5] ?: 9);
+		input_report_abs(ts->input, ABS_MT_TOUCH_MINOR,
+				 p[v2 ? 6 : 5] ?: 9);
 	}
 
-	for_each_clear_bit(i, &down_slots, ts->max_touches) {
-		if (ts->active_slots & BIT(i)) {
-			input_mt_slot(ts->input, i);
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
-		}
-	}
+	ft3683g_sync(ts);
+}
 
-	ts->active_slots = down_slots;
-	input_report_key(ts->input, BTN_TOUCH, down_slots != 0);
+static void ft3683g_report_gesture(struct ft3683g_ts *ts)
+{
+	u8 gesture;
+
+	if (!device_may_wakeup(&ts->spi->dev) ||
+	    ft3683g_read_reg(ts, FTS_REG_GESTURE_ID, &gesture) ||
+	    gesture != FTS_GESTURE_DOUBLE_TAP)
+		return;
+
+	input_report_key(ts->input, KEY_WAKEUP, 1);
+	input_sync(ts->input);
+	input_report_key(ts->input, KEY_WAKEUP, 0);
 	input_sync(ts->input);
 }
 
-static void ft3683g_report_v2(struct ft3683g_ts *ts, const u8 *buf)
+static void ft3683g_set_finger(struct ft3683g_ts *ts, bool down)
 {
-	unsigned int event_num = buf[1] & 0x0f;
-	unsigned long down_slots = 0;
-	unsigned int i;
+	ts->finger_down = down;
+	input_report_key(ts->finger_input, KEY_WAKEUP, down);
+	input_sync(ts->finger_input);
+}
 
-	if (!event_num || event_num > ts->max_touches)
+/* Returns true if the interrupt came from the fingerprint sensor */
+static bool ft3683g_report_finger(struct ft3683g_ts *ts)
+{
+	u8 buf[FTS_FINGER_DATA_LEN];
+	bool event;
+
+	if (ft3683g_read(ts, FTS_REG_FINGER_DATA, buf, sizeof(buf)))
+		return false;
+
+	event = buf[1] == FTS_FINGER_EVENT;
+	if (event)
+		ft3683g_set_finger(ts, !buf[8]);
+
+	/* A finger that woke the display is followed until it is lifted */
+	if (!ts->gesture && (!event || buf[8])) {
+		ft3683g_set_finger(ts, false);
+		ts->finger = false;
+		ft3683g_write_reg(ts, FTS_REG_FINGER_EN, 0);
+	}
+
+	return event;
+}
+
+static void ft3683g_handle_event(struct ft3683g_ts *ts)
+{
+	u8 etype;
+
+	if (ft3683g_read(ts, FTS_REG_TOUCH_DATA, ts->touch_buf,
+			 FTS_TOUCH_DATA_LEN_V2))
 		return;
 
-	for (i = 0; i < event_num; i++) {
-		size_t base = FTS_ONE_TCH_LEN_V2 * i + 4;
-		u8 id = buf[base + 2] >> 4;
-		u8 flag = buf[base] >> 6;
-		bool down = (flag == FTS_FLAG_DOWN || flag == FTS_FLAG_CONTACT);
-		u32 x, y;
-		u8 area, minor;
-
-		if (id >= ts->max_touches)
-			break;
-
-		input_mt_slot(ts->input, id);
-		if (down) {
-			x = (((u32)(buf[base] & 0x0f) << 12) |
-			     ((u32)buf[base + 1] << 4) |
-			     ((buf[base + 4] >> 4) & 0x0f)) >> 4;
-			y = (((u32)(buf[base + 2] & 0x0f) << 12) |
-			     ((u32)buf[base + 3] << 4) |
-			     (buf[base + 4] & 0x0f)) >> 4;
-			area = buf[base + 5] ?: 9;
-			minor = buf[base + 6] ?: 9;
-
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-			touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
-			input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, area);
-			input_report_abs(ts->input, ABS_MT_TOUCH_MINOR, minor);
-			down_slots |= BIT(id);
-		} else {
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
-		}
+	/* The firmware has restarted */
+	if (ts->touch_buf[1] == 0xff && ts->touch_buf[2] == 0xff &&
+	    ts->touch_buf[3] == 0xff && ts->touch_buf[4] == 0xff) {
+		if (ts->gesture)
+			ft3683g_gesture_mode(ts);
+		ft3683g_sync(ts);
+		return;
 	}
 
-	for_each_clear_bit(i, &down_slots, ts->max_touches) {
-		if (ts->active_slots & BIT(i)) {
-			input_mt_slot(ts->input, i);
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
-		}
+	if (ts->finger && ft3683g_report_finger(ts) && ts->gesture)
+		return;
+
+	if (ts->gesture) {
+		ft3683g_report_gesture(ts);
+		return;
 	}
 
-	ts->active_slots = down_slots;
-	input_report_key(ts->input, BTN_TOUCH, down_slots != 0);
-	input_sync(ts->input);
+	etype = (ts->touch_buf[1] >> 4) & 0x0f;
+	if (etype == FTS_TOUCH_ETYPE_DEFAULT || etype == FTS_TOUCH_ETYPE_V2)
+		ft3683g_report(ts, ts->touch_buf);
 }
 
 static irqreturn_t ft3683g_irq_thread(int irq, void *data)
 {
-	struct ft3683g_ts *ts = data;
-	u8 etype;
-	int ret;
-
-	ret = ft3683g_read(ts, FTS_REG_TOUCH_DATA, ts->touch_buf,
-			   FTS_TOUCH_DATA_LEN_V2);
-	if (ret)
-		return IRQ_HANDLED;
-
-	if (ts->touch_buf[1] == 0xff && ts->touch_buf[2] == 0xff &&
-	    ts->touch_buf[3] == 0xff && ts->touch_buf[4] == 0xff)
-		return IRQ_HANDLED;
-
-	etype = (ts->touch_buf[1] >> 4) & 0x0f;
-	if (etype == FTS_TOUCH_ETYPE_DEFAULT)
-		ft3683g_report_v1(ts, ts->touch_buf);
-	else if (etype == FTS_TOUCH_ETYPE_V2)
-		ft3683g_report_v2(ts, ts->touch_buf);
-
+	ft3683g_handle_event(data);
 	return IRQ_HANDLED;
 }
 
-static void ft3683g_regulator_disable(void *data)
+static void ft3683g_sleep(struct ft3683g_ts *ts)
 {
-	regulator_disable(data);
+	guard(mutex)(&ts->state_lock);
+
+	if (ts->asleep)
+		return;
+
+	ts->asleep = true;
+	disable_irq(ts->spi->irq);
+	ts->gesture = !ft3683g_gesture_mode(ts);
+	if (ts->gesture) {
+		enable_irq_wake(ts->spi->irq);
+		enable_irq(ts->spi->irq);
+	} else {
+		ts->finger = false;
+		ft3683g_power_off(ts);
+	}
+	if (!ts->finger)
+		ft3683g_set_finger(ts, false);
+	ft3683g_sync(ts);
 }
+
+static int ft3683g_wake(struct ft3683g_ts *ts)
+{
+	int ret;
+
+	guard(mutex)(&ts->state_lock);
+
+	if (!ts->asleep)
+		return 0;
+
+	if (ts->gesture) {
+		disable_irq(ts->spi->irq);
+		disable_irq_wake(ts->spi->irq);
+		ts->gesture = false;
+		/* A reset would lose a finger that is still on the sensor */
+		if (!ts->finger_down) {
+			ts->finger = false;
+			ft3683g_assert_reset(ts);
+			gpiod_set_value_cansleep(ts->reset_gpio, 0);
+			msleep(50);
+		}
+		ft3683g_set_mode(ts, FTS_REG_GESTURE_EN, 0);
+	} else {
+		ret = ft3683g_power_on(ts, 50);
+		if (ret)
+			return ret;
+	}
+
+	if (ts->charger)
+		ft3683g_write_reg(ts, FTS_REG_CHARGER_MODE, 1);
+
+	ts->asleep = false;
+	enable_irq(ts->spi->irq);
+	return 0;
+}
+
+/* The firmware filters the noise of a charger when it knows of it */
+static void ft3683g_charger_work(struct work_struct *work)
+{
+	struct ft3683g_ts *ts = container_of(work, struct ft3683g_ts,
+					     charger_work);
+	bool charger = power_supply_is_system_supplied() > 0;
+
+	guard(mutex)(&ts->state_lock);
+
+	if (ts->charger == charger)
+		return;
+
+	ts->charger = charger;
+	if (!ts->asleep)
+		ft3683g_write_reg(ts, FTS_REG_CHARGER_MODE, charger);
+}
+
+static int ft3683g_psy_changed(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	struct ft3683g_ts *ts = container_of(nb, struct ft3683g_ts, psy_nb);
+
+	if (event == PSY_EVENT_PROP_CHANGED)
+		queue_work(system_freezable_wq, &ts->charger_work);
+
+	return NOTIFY_OK;
+}
+
+static void ft3683g_unreg_psy(void *data)
+{
+	struct ft3683g_ts *ts = data;
+
+	power_supply_unreg_notifier(&ts->psy_nb);
+	cancel_work_sync(&ts->charger_work);
+}
+
+static void ft3683g_wake_work(struct work_struct *work)
+{
+	struct ft3683g_ts *ts = container_of(work, struct ft3683g_ts, wake_work);
+
+	if (ft3683g_wake(ts))
+		dev_err(&ts->spi->dev, "failed to wake up\n");
+}
+
+/*
+ * Done in a work: The picture does not have to wait for the controller, and
+ * after a system suspend the SPI host has to resume first.
+ */
+static int ft3683g_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct ft3683g_ts *ts = container_of(follower, struct ft3683g_ts, follower);
+
+	queue_work(system_freezable_wq, &ts->wake_work);
+	return 0;
+}
+
+static int ft3683g_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct ft3683g_ts *ts = container_of(follower, struct ft3683g_ts, follower);
+
+	cancel_work_sync(&ts->wake_work);
+	ft3683g_sleep(ts);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs ft3683g_follower_funcs = {
+	.panel_prepared = ft3683g_panel_prepared,
+	.panel_unpreparing = ft3683g_panel_unpreparing,
+};
 
 static int ft3683g_probe(struct spi_device *spi)
 {
@@ -383,6 +594,7 @@ static int ft3683g_probe(struct spi_device *spi)
 		ts->max_touches = FTS_MAX_TOUCH_POINTS;
 
 	mutex_init(&ts->bus_lock);
+	mutex_init(&ts->state_lock);
 	spi_set_drvdata(spi, ts);
 
 	ts->tx_buf = devm_kzalloc(dev, FTS_MAX_BUS_BUF, GFP_KERNEL);
@@ -391,12 +603,9 @@ static int ft3683g_probe(struct spi_device *spi)
 	if (!ts->tx_buf || !ts->rx_buf || !ts->touch_buf)
 		return -ENOMEM;
 
-	ts->vdd = devm_regulator_get_optional(dev, "vdd");
-	if (IS_ERR(ts->vdd)) {
-		if (PTR_ERR(ts->vdd) != -ENODEV)
-			return dev_err_probe(dev, PTR_ERR(ts->vdd), "failed to get vdd\n");
-		ts->vdd = NULL;
-	}
+	ts->vdd = devm_regulator_get(dev, "vdd");
+	if (IS_ERR(ts->vdd))
+		return dev_err_probe(dev, PTR_ERR(ts->vdd), "failed to get vdd\n");
 
 	ts->dvdd_gpio = devm_gpiod_get_optional(dev, "dvdd", GPIOD_OUT_LOW);
 	if (IS_ERR(ts->dvdd_gpio))
@@ -406,22 +615,15 @@ static int ft3683g_probe(struct spi_device *spi)
 	if (IS_ERR(ts->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ts->reset_gpio), "failed to get reset GPIO\n");
 
-	if (ts->vdd) {
-		if (regulator_count_voltages(ts->vdd) > 0)
-			regulator_set_voltage(ts->vdd, 3300000, 3300000);
-		ret = regulator_enable(ts->vdd);
-		if (ret)
-			return dev_err_probe(dev, ret, "failed to enable vdd\n");
-		ret = devm_add_action_or_reset(dev, ft3683g_regulator_disable,
-					       ts->vdd);
-		if (ret)
-			return ret;
-	}
+	if (regulator_count_voltages(ts->vdd) > 0)
+		regulator_set_voltage(ts->vdd, 3300000, 3300000);
 
-	if (ts->dvdd_gpio)
-		gpiod_set_value_cansleep(ts->dvdd_gpio, 1);
-
-	ft3683g_reset(ts, 200);
+	ret = ft3683g_power_on(ts, 200);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable vdd\n");
+	ret = devm_add_action_or_reset(dev, ft3683g_stop, ts);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < 10; i++) {
 		ret = ft3683g_read_reg(ts, FTS_REG_CHIP_ID_H, &idh);
@@ -447,6 +649,7 @@ static int ft3683g_probe(struct spi_device *spi)
 	ts->input->name = "FocalTech FT3683G Touchscreen";
 	ts->input->id.bustype = BUS_SPI;
 
+	input_set_capability(ts->input, EV_KEY, KEY_WAKEUP);
 	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, 1079, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, 2391, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
@@ -458,15 +661,51 @@ static int ft3683g_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(dev, ret, "input_mt_init_slots failed\n");
 
+	ts->finger_input = devm_input_allocate_device(dev);
+	if (!ts->finger_input)
+		return -ENOMEM;
+
+	ts->finger_input->name = "FocalTech FT3683G Fingerprint Area";
+	ts->finger_input->id.bustype = BUS_SPI;
+	input_set_capability(ts->finger_input, EV_KEY, KEY_WAKEUP);
+
 	ret = devm_request_threaded_irq(dev, spi->irq, NULL, ft3683g_irq_thread,
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 					dev_name(dev), ts);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
 
+	INIT_WORK(&ts->wake_work, ft3683g_wake_work);
+	if (drm_is_panel_follower(dev)) {
+		ts->follower.funcs = &ft3683g_follower_funcs;
+		ret = devm_drm_panel_add_follower(dev, &ts->follower);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to follow the panel\n");
+	}
+
 	ret = input_register_device(ts->input);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register input device\n");
+
+	ret = input_register_device(ts->finger_input);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register input device\n");
+
+	if (IS_ENABLED(CONFIG_POWER_SUPPLY)) {
+		INIT_WORK(&ts->charger_work, ft3683g_charger_work);
+		ts->psy_nb.notifier_call = ft3683g_psy_changed;
+		ret = power_supply_reg_notifier(&ts->psy_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, ft3683g_unreg_psy, ts);
+		if (ret)
+			return ret;
+		queue_work(system_freezable_wq, &ts->charger_work);
+	}
+
+	/* Double tap and finger to wake are off until user space asks for them */
+	device_set_wakeup_capable(dev, true);
+	device_set_wakeup_capable(&ts->finger_input->dev, true);
 
 	dev_info(dev, "FT3683G ready (id=%02x:%02x fw=%#02x vendor=%#02x)\n",
 		 idh, idl, fw_ver, vendor);
@@ -477,9 +716,10 @@ static int ft3683g_suspend(struct device *dev)
 {
 	struct ft3683g_ts *ts = dev_get_drvdata(dev);
 
-	disable_irq(ts->spi->irq);
-	ft3683g_write_reg(ts, FTS_REG_POWER_MODE, FTS_POWER_MODE_SLEEP);
-	ft3683g_release_all(ts);
+	ft3683g_sleep(ts);
+	/* The SPI host is not back yet when the interrupt wakes the system */
+	if (ts->gesture)
+		disable_irq(ts->spi->irq);
 	return 0;
 }
 
@@ -487,9 +727,13 @@ static int ft3683g_resume(struct device *dev)
 {
 	struct ft3683g_ts *ts = dev_get_drvdata(dev);
 
-	ft3683g_reset(ts, 50);
-	enable_irq(ts->spi->irq);
-	return 0;
+	if (ts->gesture) {
+		ft3683g_handle_event(ts);
+		enable_irq(ts->spi->irq);
+	}
+
+	/* Otherwise the panel wakes it */
+	return ts->follower.funcs ? 0 : ft3683g_wake(ts);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(ft3683g_pm_ops, ft3683g_suspend, ft3683g_resume);

@@ -36,6 +36,8 @@
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
+#include "btmtk_sco.h"
+
 /*
  * Two register windows. Most of the bring-up touches the conn_infra register
  * space at 0x18000000; a handful of BGF "D-die" registers live in a separate
@@ -178,6 +180,9 @@
 #define H4_SCO				0x03
 #define H4_EVT				0x04
 
+/* How long the system stays awake after a frame from the chip. */
+#define RX_WAKE_MS			100
+
 /* How long the chip stays awake after the last activity before sleeping. */
 #define PSM_IDLE_MS			200
 /* Ownership handshake: poll ~500 us/step, re-assert the request every 16. */
@@ -198,6 +203,7 @@ struct btmtk_connsys {
 	u32 h2c_off, c2h_off;
 
 	struct hci_dev *hdev;
+	struct btmtk_sco *sco;		/* NULL without its resources */
 	struct mutex tx_lock;		/* serializes H2C pushes */
 
 	/* Runtime power save (PSM): the chip is "driver-owned" (awake) while
@@ -781,6 +787,8 @@ static void btmtk_rx_bytes(struct btmtk_connsys *bt, const u8 *buf, u32 len)
 		} else {
 			if (type == H4_EVT)
 				btmtk_fixup_event(bt->rx_skb);
+			pm_wakeup_event(bt->dev, RX_WAKE_MS);
+			bt->hdev->stat.byte_rx += bt->rx_skb->len;
 			hci_recv_frame(bt->hdev, bt->rx_skb);
 		}
 		bt->rx_skb = NULL;
@@ -1019,6 +1027,34 @@ static int btmtk_hci_close(struct hci_dev *hdev)
 	return 0;
 }
 
+/* The chip stays awake as long as it has audio to exchange */
+static void btmtk_hci_notify(struct hci_dev *hdev, unsigned int evt)
+{
+	struct btmtk_connsys *bt = hci_get_drvdata(hdev);
+	int ret;
+
+	switch (evt) {
+	case HCI_NOTIFY_ENABLE_SCO_CVSD:
+	case HCI_NOTIFY_ENABLE_SCO_TRANSP:
+		ret = btmtk_psm_get(bt);
+		if (ret)
+			break;
+		ret = btmtk_sco_start(bt->sco, hdev,
+				      evt == HCI_NOTIFY_ENABLE_SCO_TRANSP);
+		if (ret)
+			btmtk_psm_put(bt);
+		break;
+	case HCI_NOTIFY_DISABLE_SCO:
+		if (btmtk_sco_stop(bt->sco, hdev))
+			btmtk_psm_put(bt);
+		return;
+	default:
+		return;
+	}
+	if (ret)
+		dev_warn(bt->dev, "no SCO audio: %d\n", ret);
+}
+
 static int btmtk_hci_flush(struct hci_dev *hdev)
 {
 	return 0;
@@ -1070,6 +1106,16 @@ static int btmtk_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 	struct btmtk_connsys *bt = hci_get_drvdata(hdev);
 	int ret;
 
+	/* the firmware discards SCO packets on the HCI */
+	if (hci_skb_pkt_type(skb) == H4_SCO) {
+		if (!btmtk_sco_send(bt->sco, skb))
+			goto sent;
+		/* late for its connection, not worth a message */
+		hdev->stat.err_tx++;
+		kfree_skb(skb);
+		return 0;
+	}
+
 	ret = btmtk_psm_get(bt);
 	if (ret) {
 		hdev->stat.err_tx++;
@@ -1083,6 +1129,8 @@ static int btmtk_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 		return ret;
 	}
 
+sent:
+	hdev->stat.byte_tx += skb->len;
 	switch (hci_skb_pkt_type(skb)) {
 	case H4_CMD:
 		hdev->stat.cmd_tx++;
@@ -1179,6 +1227,12 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 		goto err_power_off;
 	}
 
+	bt->sco = btmtk_sco_init(pdev);
+	if (IS_ERR(bt->sco)) {
+		ret = PTR_ERR(bt->sco);
+		goto err_power_off;
+	}
+
 	bt->hdev = hci_alloc_dev();
 	if (!bt->hdev) {
 		ret = -ENOMEM;
@@ -1194,6 +1248,7 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 	bt->hdev->flush = btmtk_hci_flush;
 	bt->hdev->setup = btmtk_hci_setup;
 	bt->hdev->send = btmtk_hci_send;
+	bt->hdev->notify = btmtk_hci_notify;
 	bt->hdev->set_bdaddr = btmtk_hci_set_bdaddr;
 	hci_set_quirk(bt->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
 	/* The firmware has no valid address of its own; take it from the
@@ -1204,12 +1259,18 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 	 * features (e.g. the synchronization train) it does not implement.
 	 */
 	hci_set_quirk(bt->hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
+	/* The chip keeps the connections while the system sleeps and wakes it. */
+	hci_set_quirk(bt->hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+	if (bt->sco)
+		hci_set_quirk(bt->hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
 
 	ret = hci_register_dev(bt->hdev);
 	if (ret) {
 		dev_err(dev, "hci_register_dev failed: %d\n", ret);
 		goto err_free_hdev;
 	}
+
+	device_init_wakeup(dev, true);
 
 	dev_info(dev, "BGF Bluetooth ready (%s, power-save %s)\n",
 		 dev_name(&bt->hdev->dev), bt->psm_enabled ? "on" : "off");
@@ -1228,6 +1289,7 @@ static void btmtk_connsys_remove(struct platform_device *pdev)
 {
 	struct btmtk_connsys *bt = platform_get_drvdata(pdev);
 
+	device_init_wakeup(&pdev->dev, false);
 	if (bt->hdev) {
 		hci_unregister_dev(bt->hdev);
 		hci_free_dev(bt->hdev);
@@ -1236,6 +1298,47 @@ static void btmtk_connsys_remove(struct platform_device *pdev)
 	bgf_power_off(bt);
 	mtk_connsys_power_off(bt->cs, MTK_CONNSYS_BT);
 }
+
+static int btmtk_connsys_suspend(struct device *dev)
+{
+	struct btmtk_connsys *bt = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (bt->psm_enabled) {
+		/* The idle timer does not run while the system sleeps, and the
+		 * SoC cannot reach its sleep state with the chip driver-owned.
+		 */
+		cancel_delayed_work_sync(&bt->idle_work);
+		mutex_lock(&bt->psm_lock);
+		if (bt->bt_on && !bt->awake) {
+			psm_idle(bt);
+			if (!bt->sleeping)
+				schedule_delayed_work(&bt->idle_work,
+						      msecs_to_jiffies(PSM_IDLE_MS));
+		}
+		if (bt->bt_on && !bt->sleeping)
+			ret = -EBUSY;
+		mutex_unlock(&bt->psm_lock);
+	}
+
+	if (!ret && device_may_wakeup(dev))
+		enable_irq_wake(bt->irq);
+
+	return ret;
+}
+
+static int btmtk_connsys_resume(struct device *dev)
+{
+	struct btmtk_connsys *bt = dev_get_drvdata(dev);
+
+	if (device_may_wakeup(dev))
+		disable_irq_wake(bt->irq);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(btmtk_connsys_pm_ops, btmtk_connsys_suspend,
+				btmtk_connsys_resume);
 
 static const struct of_device_id btmtk_connsys_of_match[] = {
 	{ .compatible = "mediatek,mt6878-bluetooth" },
@@ -1249,6 +1352,7 @@ static struct platform_driver btmtk_connsys_driver = {
 	.driver = {
 		.name = "btmtk_connsys",
 		.of_match_table = btmtk_connsys_of_match,
+		.pm = pm_sleep_ptr(&btmtk_connsys_pm_ops),
 	},
 };
 module_platform_driver(btmtk_connsys_driver);

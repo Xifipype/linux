@@ -37,10 +37,14 @@ description: |
 
 properties:
   compatible:
-    enum:
-      - mediatek,mt8183-emi
-      - mediatek,mt8195-emi
-      - mediatek,mt8196-emi
+    oneOf:
+      - enum:
+          - mediatek,mt8183-emi
+          - mediatek,mt8195-emi
+          - mediatek,mt8196-emi
+      - items:
+          - const: mediatek,mt6878-emi
+          - const: mediatek,mt8195-emi
 
   '#interconnect-cells':
     const: 1

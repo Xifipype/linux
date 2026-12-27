@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MEDIATEK_VCODEC_VCP
+	tristate "MediaTek video codecs on the VCP"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MTK_VCP
+	depends on MTK_IOMMU && MTK_SMI
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Video codecs of MediaTek SoCs that are run by firmware on the video
+	  companion processor, like on the MT6878. They decode H.264, HEVC and
+	  VP9 and encode H.264 and HEVC.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called mtk-vcodec-vcp.

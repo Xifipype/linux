@@ -1324,6 +1324,16 @@ phys_addr_t mtk_connsys_emi_base(struct mtk_connsys *cs)
 }
 EXPORT_SYMBOL_GPL(mtk_connsys_emi_base);
 
+/**
+ * mtk_connsys_adie_id - chip ID of the RF companion chip
+ * @cs: connsys handle, powered on
+ */
+u16 mtk_connsys_adie_id(struct mtk_connsys *cs)
+{
+	return cs->adie_id >> 16;
+}
+EXPORT_SYMBOL_GPL(mtk_connsys_adie_id);
+
 static void mtk_connsys_put_device(void *data)
 {
 	put_device(data);

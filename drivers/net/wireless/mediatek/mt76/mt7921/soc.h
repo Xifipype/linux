@@ -5,8 +5,12 @@
 
 #include <linux/firmware.h>
 #include <linux/soc/mediatek/mtk-connsys.h>
+#include <linux/soc/mediatek/mtk-mddp.h>
 
 #include "mt7921.h"
+
+/* Time a new connection has to settle before the low power mode, see ps_mdtim */
+#define MT7921_SOC_LP_DELAY	(30 * HZ)
 
 /* State of a BSS as told to the legacy firmware */
 struct mt7921_soc_bss {
@@ -39,6 +43,14 @@ struct mt7921_soc_dev {
 	u32 rx_filter;
 	/* Enables the low power mode some time after a connection */
 	struct delayed_work lp_work;
+	/* Groups the host listens to, NULL for all, see configure_filter */
+	struct mt7921_soc_mc_list *mc;
+	bool suspended;
+	/* The modem has rings of its own, for WiFi calling */
+	bool mddp;
+	struct work_struct mddp_work;
+	int irq;
+	int ccif_irq;
 };
 
 /* Multicast addresses passed from prepare_multicast to configure_filter */
@@ -56,6 +68,7 @@ static inline struct mt7921_soc_dev *mt7921_soc_dev(struct mt792x_dev *dev)
 int mt7921_soc_legacy_send(struct mt792x_dev *dev, int id, const void *data, int len);
 int mt7921_soc_set_multicast(struct mt792x_dev *dev, struct mt7921_soc_mc_list *mc);
 void mt7921_soc_lp_work(struct work_struct *work);
+void mt7921_soc_set_suspend(struct mt792x_dev *dev, bool suspend);
 int mt7921_soc_ap_channel(struct mt792x_dev *dev, struct ieee80211_vif *vif);
 bool mt7921_soc_legacy_cmd(struct mt792x_dev *dev, struct sk_buff *skb, int cmd,
 			   int *wait_seq, int *ret);

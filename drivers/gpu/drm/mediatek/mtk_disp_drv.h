@@ -54,6 +54,8 @@ void mtk_dsi_ddp_start(struct device *dev);
 void mtk_dsi_ddp_stop(struct device *dev);
 void mtk_dsi_ddp_trigger(struct device *dev, struct cmdq_pkt *cmdq_pkt);
 const struct drm_dsc_config *mtk_dsi_ddp_get_dsc(struct device *dev);
+bool mtk_dsi_ddp_can_set_mode(struct device *dev);
+void mtk_dsi_ddp_set_mode(struct device *dev, const struct drm_display_mode *mode);
 unsigned int mtk_dsi_encoder_index(struct device *dev);
 void mtk_dsi_register_vblank_cb(struct device *dev,
 				void (*vblank_cb)(void *),

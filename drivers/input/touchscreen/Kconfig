@@ -360,6 +360,21 @@ config TOUCHSCREEN_EGALAX_SERIAL
 	  To compile this driver as a module, choose M here: the
 	  module will be called egalax_ts_serial.
 
+config TOUCHSCREEN_EPH861X
+	tristate "ESWIN EPH861x SPI touchscreen"
+	depends on SPI_MASTER
+	depends on DRM || !DRM
+	select CRC8
+	help
+	  Say Y here if you have a touchscreen with an ESWIN EPH861x
+	  controller connected over SPI, for example a CMF Phone 2 Pro
+	  with the EPD8820 panel.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called eph861x.
+
 config TOUCHSCREEN_EXC3000
 	tristate "EETI EXC3000 multi-touch panel support"
 	depends on I2C
@@ -386,6 +401,7 @@ config TOUCHSCREEN_FUJITSU
 config TOUCHSCREEN_FT3683G_SPI
 	tristate "FocalTech FT3683G SPI touchscreen"
 	depends on SPI_MASTER
+	depends on DRM || !DRM
 	help
 	  Say Y here to enable support for FocalTech FT3683G SPI touchscreens.
 

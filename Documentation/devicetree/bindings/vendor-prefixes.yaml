@@ -692,6 +692,8 @@ patternProperties:
     description: Gateworks Corporation
                  use "gateworks" vendor prefix
     deprecated: true
+  "^halomicro,.*":
+    description: Halo Microelectronics Co., Ltd.
   "^hannstar,.*":
     description: HannStar Display Corporation
   "^haochuangyi,.*":
@@ -1199,6 +1201,8 @@ patternProperties:
     deprecated: true
   "^nutsboard,.*":
     description: NutsBoard
+  "^nuvolta,.*":
+    description: NuVolta Technologies Inc.
   "^nuvoton,.*":
     description: Nuvoton Technology Corporation
   "^nvd,.*":
@@ -1569,6 +1573,8 @@ patternProperties:
     description: Sophgo Technology Inc.
   "^sourceparts,.*":
     description: Source Parts Inc.
+  "^southchip,.*":
+    description: Southchip Semiconductor Technology (Shanghai) Co., Ltd.
   "^spacemit,.*":
     description: SpacemiT (Hangzhou) Technology Co. Ltd
   "^spansion,.*":
@@ -1698,6 +1704,8 @@ patternProperties:
     description: Tianma Micro-electronics Co., Ltd.
   "^tlm,.*":
     description: Trusted Logic Mobility
+  "^tms,.*":
+    description: Beijing Tsingteng Microsystem Co., Ltd.
   "^tmt,.*":
     description: Tecon Microprocessor Technologies, LLC.
   "^topeet,.*":
@@ -1735,6 +1743,8 @@ patternProperties:
     description: Tronsmart
   "^truly,.*":
     description: Truly Semiconductors Limited
+  "^trustonic,.*":
+    description: Trustonic Limited
   "^tsd,.*":
     description: Theobroma Systems Design und Consulting GmbH
   "^turing,.*":

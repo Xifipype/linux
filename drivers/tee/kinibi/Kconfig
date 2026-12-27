@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config KINIBI
+	tristate "Trustonic Kinibi"
+	depends on ARM_FFA_TRANSPORT && OF
+	help
+	  Driver for the Kinibi (MobiCore) TEE of Trustonic where it runs as an
+	  FF-A secure partition, as on phones with a recent MediaTek SoC. The
+	  trusted applications on such a phone do the image processing of the
+	  fingerprint sensor, among other things.
+
+	  It needs the mcDriverDaemon of the vendor partition, which reads the
+	  trusted applications from the file system.
+
+	  Once loaded, the module can not be removed.

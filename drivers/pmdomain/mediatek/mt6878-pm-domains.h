@@ -38,6 +38,10 @@
 #define MT6878_TOP_AXI_PROT_EN_PERISYS_0_AUDIO		BIT(6)
 #define MT6878_TOP_AXI_PROT_EN_PERISYS_0_SSUSB		BIT(7)
 #define MT6878_TOP_AXI_PROT_EN_MMSYS_0_DISP		(BIT(18) | GENMASK(1, 0))
+#define MT6878_TOP_AXI_PROT_EN_MMSYS_0_VDEC		BIT(20)
+#define MT6878_TOP_AXI_PROT_EN_MMSYS_1_VDEC		BIT(13)
+#define MT6878_TOP_AXI_PROT_EN_MMSYS_0_VENC		BIT(12)
+#define MT6878_TOP_AXI_PROT_EN_MMSYS_1_VENC		BIT(12)
 #define MT6878_TOP_AXI_PROT_EN_MMSYS_0_CAM_MAIN		BIT(29)
 #define MT6878_TOP_AXI_PROT_EN_MMSYS_0_CAM_MAIN_2ND	BIT(30)
 #define MT6878_TOP_AXI_PROT_EN_MMSYS_0_CAM_VCORE	BIT(31)
@@ -166,7 +170,53 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6878[] = {
 					MT6878_TOP_AXI_PROT_EN_MMSYS_STA_0),
 		},
 	},
-	/* The multimedia processor (VCP), unused by Linux: only switched off */
+	/*
+	 * Video decoder and encoder, below MM_INFRA. They are left as the
+	 * bootloader hands them over until a codec is used.
+	 */
+	[MT6878_POWER_DOMAIN_VDEC] = {
+		.name = "vdec",
+		.sta_mask = MT6878_PWR_ACK,
+		.sta2nd_mask = MT6878_PWR_ACK_2ND,
+		.ctl_offs = 0xe38,
+		.pwr_sta_offs = 0xe38,
+		.pwr_sta2nd_offs = 0xe38,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = BIT(12),
+		.bp_cfg = {
+			BUS_PROT_WR_IGN(INFRA, MT6878_TOP_AXI_PROT_EN_MMSYS_0_VDEC,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_SET_0,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_CLR_0,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_STA_0),
+			BUS_PROT_WR_IGN(INFRA, MT6878_TOP_AXI_PROT_EN_MMSYS_1_VDEC,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_SET_1,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_CLR_1,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_STA_1),
+		},
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+	},
+	[MT6878_POWER_DOMAIN_VENC] = {
+		.name = "venc",
+		.sta_mask = MT6878_PWR_ACK,
+		.sta2nd_mask = MT6878_PWR_ACK_2ND,
+		.ctl_offs = 0xe40,
+		.pwr_sta_offs = 0xe40,
+		.pwr_sta2nd_offs = 0xe40,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = BIT(12),
+		.bp_cfg = {
+			BUS_PROT_WR_IGN(INFRA, MT6878_TOP_AXI_PROT_EN_MMSYS_0_VENC,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_SET_0,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_CLR_0,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_STA_0),
+			BUS_PROT_WR_IGN(INFRA, MT6878_TOP_AXI_PROT_EN_MMSYS_1_VENC,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_SET_1,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_CLR_1,
+					MT6878_TOP_AXI_PROT_EN_MMSYS_STA_1),
+		},
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+	},
+	/* The multimedia processor (VCP), which runs the video codec firmware */
 	[MT6878_POWER_DOMAIN_MM_PROC] = {
 		.name = "mm-proc",
 		.sta_mask = MT6878_PWR_ACK,

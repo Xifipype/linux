@@ -2,8 +2,8 @@
 /*
  * MediaTek MT6369 SPMI PMIC regulator driver
  *
- * Only the LDOs feeding the connectivity subsystem and the SD card slot are
- * described for now.
+ * Only the LDOs feeding the connectivity subsystem, the SD card slot, the touch
+ * controller and the fingerprint sensor are described for now.
  * Register layout taken from the MediaTek downstream driver.
  */
 
@@ -20,6 +20,7 @@
 
 #define MT6369_SWCID_H			0x0b
 
+#define MT6369_LDO_VFP_CON0		0x1c07
 #define MT6369_LDO_VCN33_1_CON0		0x1c3f
 #define MT6369_LDO_VCN33_2_CON0		0x1c4d
 #define MT6369_LDO_VMCH_CON0		0x1c95
@@ -27,6 +28,7 @@
 #define MT6369_LDO_VMC_CON0		0x1ca4
 #define MT6369_LDO_VANT18_CON0		0x1cb2
 #define MT6369_LDO_VTP_CON0		0x1c15
+#define MT6369_VFP_ANA_CON1		0x1da1
 #define MT6369_VCN33_1_ANA_CON1		0x1db1
 #define MT6369_VCN33_2_ANA_CON1		0x1db5
 #define MT6369_VMCH_ANA_CON1		0x1da9
@@ -46,9 +48,10 @@ enum mt6369_regulator_id {
 	MT6369_ID_VMCH,
 	MT6369_ID_VMC,
 	MT6369_ID_VTP,
+	MT6369_ID_VFP,
 };
 
-/* Shared by VCN33_1, VCN33_2, VMCH and VMC */
+/* Shared by VCN33_1, VCN33_2, VMCH, VMC, VTP and VFP */
 static const unsigned int mt6369_vcn33_volts[] = {
 	1200000, 1300000, 1500000, 1700000, 1800000, 2000000, 2500000, 2600000,
 	2700000, 2800000, 2900000, 3000000, 3100000, 3300000, 3400000, 3500000,
@@ -158,6 +161,8 @@ static const struct regulator_desc mt6369_regulators[] = {
 		   MT6369_LDO_VMC_CON0, MT6369_VMC_ANA_CON1),
 	MT6369_LDO(MT6369_ID_VTP, "vtp", mt6369_vcn33_volts,
 		   MT6369_LDO_VTP_CON0, MT6369_VTP_ANA_CON1),
+	MT6369_LDO(MT6369_ID_VFP, "vfp", mt6369_vcn33_volts,
+		   MT6369_LDO_VFP_CON0, MT6369_VFP_ANA_CON1),
 };
 
 static int mt6369_regulator_probe(struct platform_device *pdev)

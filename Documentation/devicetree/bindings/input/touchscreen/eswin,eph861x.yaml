@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/touchscreen/eswin,eph861x.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: ESWIN EPH861x SPI touchscreen controller
+
+maintainers:
+  - Dmitry Torokhov <dmitry.torokhov@gmail.com>
+
+description: |
+  Capacitive touchscreen controller which reports up to ten fingers. It keeps
+  its firmware and settings in its own flash.
+
+allOf:
+  - $ref: touchscreen.yaml#
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: eswin,eph861x
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  dvdd-gpios:
+    maxItems: 1
+    description: Switches the digital supply of the controller.
+
+  vdd-supply:
+    description: Analog supply, 3.3 V.
+
+  spi-max-frequency: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - reset-gpios
+  - dvdd-gpios
+  - vdd-supply
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    spi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        touchscreen@0 {
+            compatible = "eswin,eph861x";
+            reg = <0>;
+            spi-max-frequency = <9600000>;
+            interrupts-extended = <&pio 7 IRQ_TYPE_EDGE_FALLING>;
+            reset-gpios = <&pio 6 GPIO_ACTIVE_LOW>;
+            dvdd-gpios = <&pio 35 GPIO_ACTIVE_HIGH>;
+            vdd-supply = <&mt6369_vtp>;
+            touchscreen-size-x = <1080>;
+            touchscreen-size-y = <2392>;
+        };
+    };

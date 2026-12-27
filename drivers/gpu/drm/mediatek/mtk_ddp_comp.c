@@ -66,6 +66,7 @@
 #define DISP_REG_DSC_SHADOW			0x0200
 #define DSC_SHADOW_VER_MASK			GENMASK(6, 5)
 #define DSC_SHADOW_VER_1_1			BIT(5)
+#define DSC_SHADOW_VER_1_2			BIT(6)
 #define DSC_FORCE_COMMIT			BIT(0)
 #define DSC_BYPASS_SHADOW			BIT(1)
 
@@ -258,6 +259,7 @@ static void mtk_dsc_encoder_config(struct mtk_ddp_comp_dev *priv,
 	u32 slices_per_col = DIV_ROUND_UP(h, slice_h);
 	u32 chunk = dsc->slice_chunk_size;
 	u32 out_w = DIV_ROUND_UP(chunk * slices, 3);
+	bool v1_2 = dsc->dsc_version_minor == 2;
 	u32 val;
 	int i;
 
@@ -282,10 +284,16 @@ static void mtk_dsc_encoder_config(struct mtk_ddp_comp_dev *priv,
 	val = 0x00010000 | (slices > 1 ? DSC_SLICE_MODE : 0);
 	DSC_W(DISP_REG_DSC_MODE, val);
 	/* vendor values, bits [3:0] are the flatness threshold 2 << (bpc - 8) */
-	DSC_W(DISP_REG_DSC_CFG, dsc->bits_per_component == 8 ? 0x22 : 0x828);
+	if (dsc->bits_per_component == 8)
+		val = 0x22;
+	else
+		val = v1_2 ? 0x28 : 0x828;
+	DSC_W(DISP_REG_DSC_CFG, val);
 	DSC_W(DISP_REG_DSC_DBG_CON, 0);
-	mtk_ddp_write_mask(cmdq_pkt, DSC_SHADOW_VER_1_1, &priv->cmdq_reg,
-			   priv->regs, DISP_REG_DSC_SHADOW, DSC_SHADOW_VER_MASK);
+	mtk_ddp_write_mask(cmdq_pkt,
+			   v1_2 ? DSC_SHADOW_VER_1_2 : DSC_SHADOW_VER_1_1,
+			   &priv->cmdq_reg, priv->regs, DISP_REG_DSC_SHADOW,
+			   DSC_SHADOW_VER_MASK);
 
 	DSC_W(DISP_REG_DSC_PPS(0), dsc->line_buf_depth |
 	      dsc->bits_per_component << 4 | dsc->bits_per_pixel << 8 |
@@ -545,6 +553,8 @@ static const struct mtk_ddp_comp_funcs ddp_dsi = {
 	.stop = mtk_dsi_ddp_stop,
 	.trigger = mtk_dsi_ddp_trigger,
 	.get_dsc = mtk_dsi_ddp_get_dsc,
+	.can_set_mode = mtk_dsi_ddp_can_set_mode,
+	.set_mode = mtk_dsi_ddp_set_mode,
 	.encoder_index = mtk_dsi_encoder_index,
 	.register_vblank_cb = mtk_dsi_register_vblank_cb,
 	.unregister_vblank_cb = mtk_dsi_unregister_vblank_cb,

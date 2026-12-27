@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/mediatek,mt6369-sound.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6369 audio codec
+
+maintainers:
+  - Jan Benedikt <karagos01@gmail.com>
+
+description:
+  The audio codec of the MT6369 PMIC, with outputs for a receiver, headphones
+  and an external amplifier and inputs for three microphones. It can measure the
+  microphone line of a headset, which gives its type and its buttons. The plug
+  itself is detected by the USB Type-C port, whose mode switch the codec then is.
+
+allOf:
+  - $ref: /schemas/usb/usb-switch.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt6369-sound
+
+  interrupts:
+    items:
+      - description: change of the voltage at the microphone of a headset
+
+  io-channels:
+    items:
+      - description: voltage at the microphone of a headset
+
+  io-channel-names:
+    items:
+      - const: accdet
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: connection to the USB Type-C connector
+
+required:
+  - compatible
+
+dependentRequired:
+  mode-switch: [ interrupts, io-channels, io-channel-names, port ]
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/iio/adc/mediatek,mt6369-auxadc.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    codec {
+        compatible = "mediatek,mt6369-sound";
+        interrupts = <57 IRQ_TYPE_LEVEL_HIGH>;
+        io-channels = <&mt6369_adc MT6369_AUXADC_ACCDET>;
+        io-channel-names = "accdet";
+        mode-switch;
+
+        port {
+            endpoint {
+                remote-endpoint = <&usb_con_codec>;
+            };
+        };
+    };
+
+...

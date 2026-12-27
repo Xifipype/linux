@@ -4,9 +4,12 @@
 //
 // Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
 
+#include <linux/input.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <sound/jack.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 
 #include "mt6878-afe-common.h"
@@ -60,9 +63,27 @@ SND_SOC_DAILINK_DEFS(i2s_out4,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
-static struct snd_soc_dai_link_component i2s_out4_spk_codecs[] = {
-	COMP_CODEC(NULL, "tfa9873-hifi"),
-};
+SND_SOC_DAILINK_DEFS(speaker_sense,
+	DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(i2s_in4,
+	DAILINK_COMP_ARRAY(COMP_CPU("I2SIN4")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(speech_playback,
+	DAILINK_COMP_ARRAY(COMP_CPU("DL2")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(speech_capture,
+	DAILINK_COMP_ARRAY(COMP_CPU("UL4")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+static struct snd_soc_dai_link_component i2s_out4_spk_codec;
 
 /*
  * MTKAIF RX phase calibration between the MT6878 AFE and the MT6369 codec.
@@ -162,16 +183,6 @@ static int mt6878_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 	regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, 0xff, 0xb8);
 	mt6369_mtkaif_calibration_disable(cmpnt_codec);
 
-	/*
-	 * The codec calibration teardown leaves the MTKAIF calibration-mode
-	 * bits set in MTKAIF_CAL_CON, but the stock codec runs normal playback
-	 * with those bits cleared (the register reads 0 during stock earpiece
-	 * playback). Leaving them set keeps the RX interface in calibration
-	 * mode, so clear them here once calibration has finished.
-	 */
-	snd_soc_component_update_bits(cmpnt_codec, MT6369_AUD_TOP_CKPDN_CON0,
-				      0x66, 0x00);
-
 	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
 	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
 	pm_runtime_put(afe->dev);
@@ -181,9 +192,106 @@ static int mt6878_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static struct snd_soc_jack mt6878_mt6369_jack;
+
+static struct snd_soc_jack_pin mt6878_mt6369_jack_pins[] = {
+	{
+		.pin = "Headphone",
+		.mask = SND_JACK_HEADPHONE,
+	},
+	{
+		.pin = "Headset Mic",
+		.mask = SND_JACK_MICROPHONE,
+	},
+};
+
+static const struct snd_soc_dapm_widget mt6878_mt6369_jack_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+};
+
+static const struct snd_soc_dapm_route mt6878_mt6369_jack_routes[] = {
+	{ "Headphone", NULL, "HPL" },
+	{ "Headphone", NULL, "HPR" },
+	{ "AIN1", NULL, "Headset Mic" },
+};
+
+/* Headsets, on boards where the codec can detect them */
+static int mt6878_mt6369_jack_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(rtd->card);
+	struct snd_soc_jack *jack = &mt6878_mt6369_jack;
+	int ret;
+
+	if (!device_property_present(codec->dev, "mode-switch"))
+		return 0;
+
+	ret = snd_soc_dapm_new_controls(dapm, mt6878_mt6369_jack_widgets,
+					ARRAY_SIZE(mt6878_mt6369_jack_widgets));
+	if (ret)
+		return ret;
+
+	ret = snd_soc_dapm_add_routes(dapm, mt6878_mt6369_jack_routes,
+				      ARRAY_SIZE(mt6878_mt6369_jack_routes));
+	if (ret)
+		return ret;
+
+	ret = snd_soc_card_jack_new_pins(rtd->card, "Headset Jack",
+					 SND_JACK_HEADSET | SND_JACK_BTN_0 |
+					 SND_JACK_BTN_1 | SND_JACK_BTN_2,
+					 jack, mt6878_mt6369_jack_pins,
+					 ARRAY_SIZE(mt6878_mt6369_jack_pins));
+	if (ret)
+		return ret;
+
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_1, KEY_VOLUMEDOWN);
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
+
+	return snd_soc_component_set_jack(codec, jack, NULL);
+}
+
 static int mt6878_mt6369_init(struct snd_soc_pcm_runtime *rtd)
 {
+	int ret;
+
+	ret = mt6878_mt6369_jack_init(rtd);
+	if (ret)
+		return ret;
+
 	return mt6878_mt6369_mtkaif_calibration(rtd);
+}
+
+static void mt6878_mt6369_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	snd_soc_component_set_jack(snd_soc_rtd_to_codec(rtd, 0)->component,
+				   NULL, NULL);
+}
+
+/* The AFE drives the bus with 2 x 32 bits, whatever the stream is */
+static int mt6878_i2s_out4_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+					   struct snd_pcm_hw_params *params)
+{
+	struct snd_interval *channels =
+		hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+
+	channels->min = 2;
+	channels->max = 2;
+	snd_mask_none(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT));
+	params_set_format(params, SNDRV_PCM_FORMAT_S32_LE);
+
+	return 0;
+}
+
+/*
+ * This volume needs no speaker protection. Allow only the lowest steps of the
+ * amplifier: the TFA9873 stays 6 dB below the gain that the vendor uses together
+ * with a protection algorithm.
+ */
+static int mt6878_i2s_out4_init(struct snd_soc_pcm_runtime *rtd)
+{
+	return snd_soc_limit_volume(rtd->card, "Speaker Playback Volume", 3);
 }
 
 static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
@@ -215,6 +323,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 			    SND_SOC_DPCM_TRIGGER_PRE},
 		.dynamic = 1,
 		.playback_only = 1,
+		.dpcm_merged_rate = 1,
 		SND_SOC_DAILINK_REG(speaker_playback),
 	},
 	{
@@ -233,6 +342,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 		.no_pcm = 1,
 		.ignore_suspend = 1,
 		.init = mt6878_mt6369_init,
+		.exit = mt6878_mt6369_exit,
 		SND_SOC_DAILINK_REG(primary_codec),
 	},
 	{
@@ -240,6 +350,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 		.no_pcm = 1,
 		.playback_only = 1,
 		.ignore_suspend = 1,
+		.be_hw_params_fixup = mt6878_i2s_out4_hw_params_fixup,
 		SND_SOC_DAILINK_REG(i2s_out4),
 	},
 	{
@@ -247,6 +358,45 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 		.no_pcm = 1,
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(pcm_1),
+	},
+	/* what the speaker amplifier measures, for a speaker protection */
+	{
+		.name = "Speaker_Sense",
+		.stream_name = "Speaker_Sense",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
+			    SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(speaker_sense),
+	},
+	{
+		.name = "I2SIN4 BE",
+		.no_pcm = 1,
+		.capture_only = 1,
+		.ignore_suspend = 1,
+		.be_hw_params_fixup = mt6878_i2s_out4_hw_params_fixup,
+		SND_SOC_DAILINK_REG(i2s_in4),
+	},
+	/* both directions of a call for a headset that is not on the codec */
+	{
+		.name = "Speech_Playback",
+		.stream_name = "Speech_Playback",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
+			    SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		.dpcm_merged_rate = 1,
+		SND_SOC_DAILINK_REG(speech_playback),
+	},
+	{
+		.name = "Speech_Capture",
+		.stream_name = "Speech_Capture",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
+			    SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		.dpcm_merged_rate = 1,
+		SND_SOC_DAILINK_REG(speech_capture),
 	},
 };
 
@@ -276,7 +426,8 @@ static struct snd_soc_card mt6878_mt6369_card = {
 static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6878_mt6369_card;
-	struct device_node *platform_node, *codec_node, *spk_codec_node;
+	struct device_node *platform_node, *codec_node;
+	struct of_phandle_args spk_args = {};
 	struct snd_soc_dai_link *dai_link;
 	int ret, i, num_amps;
 
@@ -310,17 +461,29 @@ static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 		dai_link->codecs->of_node = codec_node;
 	}
 
-	spk_codec_node = of_parse_phandle(pdev->dev.of_node,
-					  "mediatek,speaker-codec", 0);
-	if (spk_codec_node) {
-		i2s_out4_spk_codecs[0].name = NULL;
-		i2s_out4_spk_codecs[0].of_node = spk_codec_node;
-		i2s_out4_spk_codecs[0].dai_name = "tfa9873-hifi";
+	/* Boards list every amplifier they may carry, only one of them probes */
+	ret = 0;
+	for (i = 0; ; i++) {
+		spk_args.np = of_parse_phandle(pdev->dev.of_node,
+					       "mediatek,speaker-codec", i);
+		if (!spk_args.np)
+			break;
+		ret = snd_soc_get_dlc(&spk_args, &i2s_out4_spk_codec);
+		if (!ret)
+			break;
+		of_node_put(spk_args.np);
+	}
+	if (ret) {
+		ret = dev_err_probe(&pdev->dev, ret, "no speaker amplifier\n");
+		goto put_codec_node;
+	}
+	if (spk_args.np) {
 		for_each_card_prelinks(card, i, dai_link) {
 			if (strcmp(dai_link->name, "I2SOUT4 BE"))
 				continue;
-			dai_link->codecs = i2s_out4_spk_codecs;
-			dai_link->num_codecs = ARRAY_SIZE(i2s_out4_spk_codecs);
+			dai_link->codecs = &i2s_out4_spk_codec;
+			dai_link->num_codecs = 1;
+			dai_link->init = mt6878_i2s_out4_init;
 		}
 	}
 
@@ -344,7 +507,8 @@ static int mt6878_mt6369_dev_probe(struct platform_device *pdev)
 
 	for (i = 0; i < num_amps; i++)
 		of_node_put(mt6878_mt6369_spk_amps[i].dlc.of_node);
-	of_node_put(spk_codec_node);
+	of_node_put(spk_args.np);
+put_codec_node:
 	of_node_put(codec_node);
 put_platform_node:
 	of_node_put(platform_node);
@@ -361,6 +525,7 @@ static struct platform_driver mt6878_mt6369_driver = {
 	.driver = {
 		.name = "mt6878-mt6369",
 		.of_match_table = mt6878_mt6369_dt_match,
+		.pm = &snd_soc_pm_ops,
 	},
 	.probe = mt6878_mt6369_dev_probe,
 };

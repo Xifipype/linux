@@ -132,6 +132,18 @@ config LEDS_SGM3140
 	  This option enables support for the SGM3140 500mA Buck/Boost Charge
 	  Pump LED Driver.
 
+config LEDS_SGM37864
+	tristate "LED support for the SGM37864 and OCP81375"
+	depends on I2C && GPIOLIB
+	depends on V4L2_FLASH_LED_CLASS || !V4L2_FLASH_LED_CLASS
+	select REGMAP_I2C
+	help
+	  This option enables support for the SG Micro SGM37864 and Orient Chip
+	  OCP81375 dual flash LED drivers with torch and flash mode.
+
+	  This driver can be built as a module, it will be called
+	  "leds-sgm37864".
+
 config LEDS_SY7802
 	tristate "LED support for the Silergy SY7802"
 	depends on I2C && OF

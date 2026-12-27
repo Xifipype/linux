@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/frequency-limit-cooling.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Cooling by fixed frequency limits
+
+maintainers:
+  - Daniel Lezcano <daniel.lezcano@kernel.org>
+
+description:
+  The cooling states of a CPU or GPU count the steps of its frequency table. When
+  the table comes from the firmware or from fuses, the device tree cannot know
+  which state stands for which frequency. The limits of the skin temperature or
+  of the battery are frequencies that were found for the product. This cooling
+  device has one state for each of them.
+
+properties:
+  compatible:
+    const: frequency-limit-cooling
+
+  device:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The GPU or a CPU. For a CPU the limit covers all CPUs that share its clock.
+
+  limits-hz:
+    description: Highest frequency in cooling state 1, 2 and so on.
+    minItems: 1
+    maxItems: 16
+
+  "#cooling-cells":
+    const: 2
+
+required:
+  - compatible
+  - device
+  - limits-hz
+  - "#cooling-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    cooling-cpu0 {
+        compatible = "frequency-limit-cooling";
+        device = <&cpu0>;
+        limits-hz = <1900000000 1800000000 1600000000>;
+        #cooling-cells = <2>;
+    };

@@ -113,7 +113,6 @@ obj-$(CONFIG_LEDS_SPI_BYTE)		+= leds-spi-byte.o
 obj-$(CONFIG_LEDS_USER)			+= uleds.o
 
 # Flash and Torch LED Drivers
-obj-$(CONFIG_LEDS_CLASS)		+= leds-sgm37864.o
 obj-$(CONFIG_LEDS_CLASS_FLASH)		+= flash/
 
 # RGB LED Drivers

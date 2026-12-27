@@ -69,6 +69,10 @@ properties:
     minItems: 1
     maxItems: 2
 
+  interconnects:
+    maxItems: 1
+    description: Path from the DRAM to the display
+
   mediatek,gce-client-reg:
     description: The register of client driver can be configured by gce with
       4 arguments defined in this property, such as phandle of gce, subsys id,

@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mediatek,mt6878-vcodec-dec.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek video decoder and encoder with firmware on the VCP
+
+maintainers:
+  - Yunfei Dong <yunfei.dong@mediatek.com>
+
+description:
+  The firmware of the video companion processor (VCP) runs these codecs from
+  parsing the stream to handling their interrupts. What is left is to supply
+  them with power and memory and to tell the firmware what to do.
+
+properties:
+  compatible:
+    enum:
+      - mediatek,mt6878-vcodec-dec
+      - mediatek,mt6878-vcodec-enc
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    minItems: 1
+    items:
+      - description: The clock of the codec
+      - description: The mux that chooses its rate, only for the encoder
+
+  clock-names:
+    items:
+      - const: venc
+      - const: sel
+
+  operating-points-v2: true
+
+  opp-table:
+    type: object
+
+  dvfsrc-vcore-supply:
+    description:
+      Vcore as the encoder needs it for its clock. Without this supply the
+      clock keeps the rate that it has.
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  mediatek,larb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SMI larb that connects the codec to the memory
+
+  mediatek,vcp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The processor whose firmware runs the codec
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - iommus
+  - power-domains
+  - mediatek,larb
+  - mediatek,vcp
+
+dependencies:
+  dvfsrc-vcore-supply: [ operating-points-v2 ]
+  operating-points-v2: [ clock-names ]
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt6878-clock.h>
+    #include <dt-bindings/power/mediatek,mt6878-power.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        video-codec@16000000 {
+            compatible = "mediatek,mt6878-vcodec-dec";
+            reg = <0 0x16000000 0 0x1000>;
+            clocks = <&vdecsys CLK_VDE2_VDEC_CKEN>;
+            iommus = <&disp_iommu 0x2a2>;
+            power-domains = <&spm MT6878_POWER_DOMAIN_VDEC>;
+            mediatek,larb = <&smi_larb4>;
+            mediatek,vcp = <&vcp>;
+        };
+    };

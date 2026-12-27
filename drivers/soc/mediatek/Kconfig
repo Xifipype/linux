@@ -74,27 +74,44 @@ config MTK_CONNSYS
 	  SoCs.
 
 config MTK_CONNSYS_GNSS
-	tristate "MediaTek connsys GNSS (GPS) subsystem"
+	tristate "MediaTek connsys GNSS receiver"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on HAVE_ARM_SMCCC && OF
-	depends on WWAN
+	depends on GNSS
 	depends on MTK_CONNSYS
 	help
-	  Say yes here to bring up the GPS subsystem of the MediaTek
-	  connectivity combo (connsys) on SoCs like the MT6878. The
-	  sensitive power sequencing is performed by the resident TF-A
-	  through an SMC service; this driver orchestrates it and talks
-	  to the GPS MCU. Currently a bring-up (milestone) driver.
+	  Say yes here to use the GNSS receiver in the MediaTek
+	  connectivity subsystem (connsys) of SoCs like the MT6878. It
+	  shows up as a GNSS device that carries the measurements of the
+	  satellites in a binary protocol, userspace has to compute the
+	  position from them.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-connsys-gnss.
 
 config MTK_CCCI
 	tristate "MediaTek modem control and communication (CCCI)"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on HAVE_ARM_SMCCC && OF
+	depends on MTK_MDDP || !MTK_MDDP
 	depends on WWAN
 	help
 	  Say yes here to boot the integrated cellular modem of MediaTek
 	  SoCs like the MT6878 and to talk to it through the CCIF mailbox.
 	  The modem firmware has to be loaded by the bootloader.
+
+config MTK_MDDP
+	tristate "MediaTek modem access to the WiFi hardware"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  Say yes here to let the modem of SoCs like the MT6878 exchange
+	  packets with the WiFi hardware on its own, as it does for WiFi
+	  calling. This has to be turned on with the module parameter
+	  "enable" too.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-mddp.
 
 config MTK_DISP_REFRESH
 	tristate "MediaTek bootloader command mode panel refresh"
@@ -157,5 +174,15 @@ config MTK_SOCINFO
 	  The MediaTek SoC Information (mtk-socinfo) driver provides
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
+
+config MTK_VCP
+	tristate "MediaTek video companion processor (VCP)"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC && OF && HAS_DMA
+	help
+	  The video codecs of some MediaTek SoCs, for example the MT6878, are
+	  run by firmware on a RISC-V core. This driver starts the core and
+	  passes messages to it. It is needed for hardware video decoding and
+	  encoding.
 
 endmenu

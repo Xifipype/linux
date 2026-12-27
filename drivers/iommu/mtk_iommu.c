@@ -158,6 +158,7 @@
 #define HYP_MMU_TYPE2			BIT(22)
 
 #define MTK_SIP_HYPMMU_TYPE2_ENABLED	0xbb00ffa4
+#define MTK_SIP_HYPMMU_TYPE2_SHARE	0xbb00ffa5
 #define MTK_SIP_HYPMMU_TYPE2_INV	0xbb00ffa7
 
 /*
@@ -206,6 +207,7 @@ enum mtk_iommu_plat {
 struct mtk_iommu_iova_region {
 	dma_addr_t		iova_base;
 	unsigned long long	size;
+	bool			hyp_share; /* shared with the secure masters */
 };
 
 struct mtk_iommu_suspend_reg {
@@ -404,6 +406,14 @@ static const struct mtk_iommu_iova_region mt8192_multi_dom[MT8192_MULTI_REGION_N
 	{ .iova_base = 0x240000000ULL,	.size = 0x4000000},	/* CCU0 */
 	{ .iova_base = 0x244000000ULL,	.size = 0x4000000},	/* CCU1 */
 	#endif
+};
+
+static const struct mtk_iommu_iova_region mt6878_multi_dom[] = {
+	{ .iova_base = 0,		.size = MTK_IOMMU_IOVA_SZ_4G },	/* GCE, video encoder */
+#if IS_ENABLED(CONFIG_ARCH_DMA_ADDR_T_64BIT)
+	{ .iova_base = 0x110000000ULL,	.size = 0x60000000, .hyp_share = true },	/* VCP */
+	{ .iova_base = 0x170000000ULL,	.size = 0x90000000 },	/* video decoder */
+#endif
 };
 
 /* If 2 M4U share a domain(use the same hwlist), Put the corresponding info in first data.*/
@@ -736,6 +746,17 @@ static int mtk_iommu_domain_finalise(struct mtk_iommu_domain *dom,
 update_iova_region:
 	/* Update the iova region for this domain */
 	region = data->plat_data->iova_region + region_id;
+	if (data->hyp_mmu && region->hyp_share) {
+		struct arm_smccc_res res;
+
+		/* The hypervisor looks at this while it mirrors the mappings. */
+		arm_smccc_smc(MTK_SIP_HYPMMU_TYPE2_SHARE, region->iova_base >> 12,
+			      region->size >> 12, data->plat_data->hyp_tab_id,
+			      0, 0, 0, 0, &res);
+		if (res.a0)
+			dev_err(data->dev, "hyp-mmu share of region %u failed %lu\n",
+				region_id, res.a0);
+	}
 	dom->domain.geometry.aperture_start = region->iova_base;
 	dom->domain.geometry.aperture_end = region->iova_base + region->size - 1;
 	dom->domain.geometry.force_aperture = true;
@@ -813,7 +834,8 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 		}
 		dom->bank = &data->bank[bankid];
 
-		if (data->plat_data->direct_size) {
+		/* All regions share one table: it needs the window only once */
+		if (data->plat_data->direct_size && frstdata->share_dom == dom) {
 			mtk_iommu_map_direct(dom, data);
 			direct_sync = true;
 		}
@@ -1841,6 +1863,16 @@ static const struct mtk_iommu_plat_data mt6878_data_apu = {
 };
 
 /*
+ * The ports of the fake larb 21 stand for the masters whose larb ports the
+ * firmware sets up: 0 GCE, 1 VCP, 2 video decoder, 3 video encoder.
+ */
+static const unsigned int mt6878_larb_region_msk[][MTK_LARB_NR_MAX] = {
+	[0] = {[21] = BIT(0) | BIT(3)},
+	[1] = {[21] = BIT(1)},
+	[2] = {[21] = BIT(2)},
+};
+
+/*
  * MT6878 display M4U. Minimal single-bank config whose only purpose in this
  * port is to give the GCE/CMDQ a translating default domain so it can fetch
  * its command buffer (which dma-direct places above 4 GB, out of the GCE's
@@ -1849,8 +1881,8 @@ static const struct mtk_iommu_plat_data mt6878_data_apu = {
  * (OVL via larb0) is deliberately left OUT of mediatek,larbs so it keeps its
  * working physical (bypass) path; only a fake GCE larb (id 21, standing in
  * for the vendor's pseudo-larb 41) is attached. larbid_remap is only used by
- * the fault handler print, so a placeholder is fine. single_domain = one
- * 0..4 GB aperture, one page table.
+ * the fault handler print, so a placeholder is fine. The GCE lives in the
+ * 0..4 GB aperture, the video codec firmware expects its memory above it.
  */
 static const struct mtk_iommu_plat_data mt6878_data = {
 	.m4u_plat       = M4U_MT6878,
@@ -1860,8 +1892,9 @@ static const struct mtk_iommu_plat_data mt6878_data = {
 	.inv_sel_reg    = REG_MMU_INV_SEL_GEN2,
 	.banks_num      = 1,
 	.banks_enable   = {true},
-	.iova_region    = single_domain,
-	.iova_region_nr = ARRAY_SIZE(single_domain),
+	.iova_region    = mt6878_multi_dom,
+	.iova_region_nr = ARRAY_SIZE(mt6878_multi_dom),
+	.iova_region_larb_msk = mt6878_larb_region_msk,
 	.direct_base    = 0x40000000,
 	.direct_size    = 0xc0000000,
 	.larbid_remap   = {{0}, {1}, {21}, {0}, {0}, {0}, {0}, {0}},

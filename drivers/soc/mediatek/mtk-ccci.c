@@ -41,6 +41,7 @@
 #include <linux/random.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
+#include <linux/soc/mediatek/mtk-mddp.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
@@ -231,9 +232,12 @@ static const struct ccci_bus_prot md_bus_prot[] = {
 #define CCCI_CONTROL_TX			1
 #define CCCI_SYSTEM_RX			2
 #define CCCI_SYSTEM_TX			3
+#define CCCI_AUDIO_RX			4
 #define CCCI_FS_TX			15
 #define CCCI_RPC_RX			32
 #define CCCI_RPC_TX			33
+#define CCCI_WIFI_PROXY_RX		187
+#define CCCI_WIFI_PROXY_TX		188
 #define CCCI_MAX_CH			512
 
 #define MD_INIT_START_BOOT		0
@@ -511,9 +515,17 @@ struct ccci_port {
 	struct sk_buff_head rx_list;
 	wait_queue_head_t rx_wq;
 	struct mutex tx_mutex;
+	struct wakeup_source *rx_ws;
 };
 
 #define CCCI_PORT_RX_MAX		256
+
+/* Time the system stays awake for a message, a data packet, a modem crash */
+#define CCCI_WAKE_PORT_MS		500
+#define CCCI_WAKE_NET_MS		300
+#define CCCI_WAKE_EXCEPTION_MS		10000
+/* From the interrupt until the messages are sorted to their ports */
+#define CCCI_WAKE_IRQ_MS		100
 
 static const struct ccci_port ccci_port_cfg[] = {
 	{ .name = "ccci_fs",     .rx_ch = 14,  .tx_ch = 15,  .txq = 4, .user_header = true },
@@ -525,6 +537,9 @@ static const struct ccci_port ccci_port_cfg[] = {
 	{ .name = "ccci_at2",    .rx_ch = 38,  .tx_ch = 40,  .txq = 1 },
 	{ .name = "ccci_mipc0",  .rx_ch = 214, .tx_ch = 215, .txq = 5 },
 	{ .name = "ccci_mipc1",  .rx_ch = 216, .tx_ch = 217, .txq = 5 },
+	/* packet filters and frames of the WiFi calling tunnel */
+	{ .name = "ccci_wifi_proxy", .rx_ch = CCCI_WIFI_PROXY_RX,
+	  .tx_ch = CCCI_WIFI_PROXY_TX, .txq = 1 },
 };
 
 struct mtk_ccci {
@@ -547,6 +562,7 @@ struct mtk_ccci {
 	/* data path: one RX queue, uplink on TX queue 0 */
 	int irq_dpmaif;
 	bool dpmaif_up;
+	struct wakeup_source *net_ws;
 	struct net_device *napi_dev;
 	struct napi_struct napi;
 	struct net_device *ccmni[CCMNI_NUM];
@@ -610,6 +626,7 @@ struct mtk_ccci {
 	u16 rx_seq[CCCI_MAX_CH];
 
 	struct ccci_port ports[ARRAY_SIZE(ccci_port_cfg)];
+	struct mtk_mddp_modem mddp;
 };
 
 static void ccci_set_state(struct mtk_ccci *ccci, enum md_state state)
@@ -620,6 +637,7 @@ static void ccci_set_state(struct mtk_ccci *ccci, enum md_state state)
 	wake_up_all(&ccci->state_wq);
 	/* the WWAN AT port only exists while the modem answers */
 	schedule_work(&ccci->wwan_work);
+	mtk_mddp_modem_ready(state == MD_STATE_READY);
 }
 
 static unsigned long ccci_smc(unsigned long req, unsigned long sub,
@@ -1384,12 +1402,17 @@ static void ccci_dispatch(struct mtk_ccci *ccci, struct sk_buff *skb)
 	case CCCI_SYSTEM_RX:
 		ccci_handle_system(ccci, hdr);
 		break;
+	case MTK_MDDP_CCCI_RX:
+		skb_pull(skb, sizeof(*hdr));
+		mtk_mddp_modem_rx(skb);
+		return;
 	default:
 		port = ccci_port_by_rx(ccci, ch);
 		if (!port) {
 			dev_info_ratelimited(ccci->dev, "dropping packet on channel %u\n", ch);
 			break;
 		}
+		__pm_wakeup_event(port->rx_ws, CCCI_WAKE_PORT_MS);
 		if (!port->user_header)
 			skb_pull(skb, sizeof(*hdr));
 		if (port->wwan_at) {
@@ -1445,6 +1468,7 @@ static void ccci_rx_work(struct work_struct *work)
 
 	if (test_and_clear_bit(CCIF_D2H_EX_INIT, &ccci->pending_ch)) {
 		dev_err(ccci->dev, "modem exception, handshaking\n");
+		pm_wakeup_event(ccci->dev, CCCI_WAKE_EXCEPTION_MS);
 		ccci_set_state(ccci, MD_STATE_EXCEPTION);
 		ccci_ccif_kick(ccci, CCIF_H2D_EX_ACK);
 	}
@@ -1479,6 +1503,7 @@ static irqreturn_t ccci_ccif_irq(int irq, void *data)
 	writel(bits, ccci->ap_ccif + CCIF_ACK);
 	for_each_set_bit(i, &bits, CCIF_NUM_QUEUES)
 		set_bit(i, &ccci->pending_ch);
+	pm_wakeup_event(ccci->dev, CCCI_WAKE_IRQ_MS);
 	queue_work(system_highpri_wq, &ccci->rx_work);
 
 	return IRQ_HANDLED;
@@ -1495,6 +1520,7 @@ static irqreturn_t ccci_ccif_exp_irq(int irq, void *data)
 	dev_info(ccci->dev, "exception interrupt: %#x\n", ch);
 	for_each_set_bit(i, &bits, 24)
 		set_bit(i, &ccci->pending_ch);
+	pm_wakeup_event(ccci->dev, CCCI_WAKE_IRQ_MS);
 	queue_work(system_highpri_wq, &ccci->rx_work);
 
 	return IRQ_HANDLED;
@@ -1621,23 +1647,51 @@ static __poll_t ccci_port_poll(struct file *file, poll_table *wait)
 /*
  * The RPC server maps the DRDI region: it copies the RF parameter sets of
  * this board variant from the modem image there when the modem asks for it.
+ * The speech daemon maps a region for the data of the modem and one for the
+ * parameters of its speech processing. The WiFi calling daemon maps a ring
+ * for the packets the modem wants to see. The offset counts these in pages.
  */
 static int ccci_port_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct ccci_port *port = file->private_data;
 	struct mtk_ccci *ccci = port->ccci;
 	unsigned long size = vma->vm_end - vma->vm_start;
+	int id;
 
-	if (port->rx_ch != CCCI_RPC_RX || !ccci->smem[SMEM_MD_DRDI].valid ||
-	    ccci->smem[SMEM_MD_DRDI].cached || vma->vm_pgoff ||
-	    size > PAGE_ALIGN(ccci->smem[SMEM_MD_DRDI].size))
+	if (port->rx_ch == CCCI_RPC_RX && vma->vm_pgoff == 0)
+		id = SMEM_MD_DRDI;
+	else if (port->rx_ch == CCCI_AUDIO_RX && vma->vm_pgoff == 0)
+		id = SMEM_RAW_AUDIO;
+	else if (port->rx_ch == CCCI_AUDIO_RX && vma->vm_pgoff == 1)
+		id = SMEM_RAW_USIP;
+	else if (port->rx_ch == CCCI_WIFI_PROXY_RX && vma->vm_pgoff == 0)
+		id = SMEM_MD_WIFI_PROXY;
+	else
+		return -EINVAL;
+
+	if (!ccci->smem[id].valid || ccci->smem[id].cached ||
+	    size > PAGE_ALIGN(ccci->smem[id].size))
 		return -EINVAL;
 
 	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	return remap_pfn_range(vma, vma->vm_start,
 			       PHYS_PFN(ccci->nc_smem_phys +
-					ccci->smem[SMEM_MD_DRDI].ap_offset),
+					ccci->smem[id].ap_offset),
 			       size, vma->vm_page_prot);
+}
+
+static int ccci_mddp_send(void *priv, const void *data, u32 len)
+{
+	struct mtk_ccci *ccci = priv;
+	struct ccci_header hdr = {
+		.data[1] = cpu_to_le32(sizeof(hdr) + len),
+		.channel = cpu_to_le16(MTK_MDDP_CCCI_TX),
+	};
+
+	if (ccci->state != MD_STATE_READY)
+		return -ENODEV;
+
+	return ccci_send(ccci, 1, &hdr, data, len, true);
 }
 
 /* the primary AT channel, exported as a WWAN AT port */
@@ -2265,6 +2319,9 @@ static int dpmaif_poll(struct napi_struct *napi, int budget)
 		pits++;
 	}
 
+	if (done)
+		__pm_wakeup_event(ccci->net_ws, CCCI_WAKE_NET_MS);
+
 	/* hand the buffers and the PIT entries back */
 	dma_wmb();
 	if (ccci->bat_wr != bat_wr)
@@ -2794,6 +2851,25 @@ static void __iomem *ccci_ioremap_shared(struct platform_device *pdev,
 	return devm_ioremap(&pdev->dev, res->start, resource_size(res));
 }
 
+static void ccci_wakeup_unregister(void *ws)
+{
+	wakeup_source_unregister(ws);
+}
+
+/* One wakeup source each: they tell in /sys/class/wakeup what woke the system */
+static struct wakeup_source *ccci_wakeup_register(struct mtk_ccci *ccci,
+						  const char *name)
+{
+	struct wakeup_source *ws = wakeup_source_register(ccci->dev, name);
+	int ret;
+
+	if (!ws)
+		return ERR_PTR(-ENOMEM);
+	ret = devm_add_action_or_reset(ccci->dev, ccci_wakeup_unregister, ws);
+
+	return ret ? ERR_PTR(ret) : ws;
+}
+
 static int mtk_ccci_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2889,6 +2965,9 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 	ccci->irq_dpmaif = platform_get_irq(pdev, 2);
 	if (ccci->irq_dpmaif < 0)
 		return ccci->irq_dpmaif;
+	ccci->net_ws = ccci_wakeup_register(ccci, "ccmni");
+	if (IS_ERR(ccci->net_ws))
+		return PTR_ERR(ccci->net_ws);
 	ret = devm_request_irq(dev, ccci->irq_dpmaif, dpmaif_irq,
 			       IRQF_NO_AUTOEN, "dpmaif", ccci);
 	if (ret)
@@ -2899,6 +2978,11 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 
 		*port = ccci_port_cfg[i];
 		port->ccci = ccci;
+		port->rx_ws = ccci_wakeup_register(ccci, port->name);
+		if (IS_ERR(port->rx_ws)) {
+			ccci_ports_remove(ccci, i);
+			return PTR_ERR(port->rx_ws);
+		}
 		skb_queue_head_init(&port->rx_list);
 		init_waitqueue_head(&port->rx_wq);
 		mutex_init(&port->tx_mutex);
@@ -2922,6 +3006,13 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to set up the network interfaces\n");
 	}
 
+	ccci->mddp.send = ccci_mddp_send;
+	ccci->mddp.smem = ccci_smem_vaddr(ccci, SMEM_RAW_USB);
+	ccci->mddp.smem_size = ccci->smem[SMEM_RAW_USB].size;
+	ccci->mddp.priv = ccci;
+	if (mtk_mddp_modem_register(&ccci->mddp))
+		dev_warn(dev, "no memory for the access of the modem to WiFi\n");
+
 	return 0;
 }
 
@@ -2935,8 +3026,67 @@ static void mtk_ccci_remove(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(ccci->ports); i++)
 		skb_queue_purge(&ccci->ports[i].rx_list);
 	cancel_work_sync(&ccci->rx_work);
+	mtk_mddp_modem_unregister();
 	ccci_net_exit(ccci);
 }
+
+/*
+ * The modem keeps running while the system sleeps. Data packets and modem
+ * crashes have to wake the system too: with a pending interrupt that does
+ * not, the SoC leaves its sleep state again and again.
+ */
+static int mtk_ccci_suspend(struct device *dev)
+{
+	struct mtk_ccci *ccci = dev_get_drvdata(dev);
+
+	if (device_may_wakeup(dev)) {
+		enable_irq_wake(ccci->irq_exp);
+		enable_irq_wake(ccci->irq_dpmaif);
+	}
+
+	return 0;
+}
+
+static int mtk_ccci_resume(struct device *dev)
+{
+	struct mtk_ccci *ccci = dev_get_drvdata(dev);
+
+	if (device_may_wakeup(dev)) {
+		disable_irq_wake(ccci->irq_dpmaif);
+		disable_irq_wake(ccci->irq_exp);
+	}
+
+	return 0;
+}
+
+/*
+ * The register part of the DPMAIF loses power when the SoC sleeps deep enough
+ * (the marker written at start is zero then), while the queues are in an
+ * always-on part. Mask the unused interrupts again and drop those that the
+ * power cycle raised.
+ */
+static int mtk_ccci_resume_noirq(struct device *dev)
+{
+	struct mtk_ccci *ccci = dev_get_drvdata(dev);
+	void __iomem *ao = ccci->dpmaif_ao;
+	void __iomem *pd = ccci->dpmaif_pd;
+
+	if (!ccci->dpmaif_up || readl(pd + DPMAIF_PD_DL_RESERVE_RW))
+		return 0;
+
+	writel(0xff, pd + DPMAIF_PD_DL_RESERVE_RW);
+	writel(~DPMAIF_UL_INTR_MASK, ao + DPMAIF_AO_UL_AP_L2TIMSR0);
+	writel(~DPMAIF_UL_INTR_MASK, pd + DPMAIF_PD_UL_L2TISAR0);
+	writel(~DPMAIF_DL_INTR_MASK, ao + DPMAIF_AO_UL_APDL_L2TIMSR0);
+	writel(~DPMAIF_DL_INTR_MASK, pd + DPMAIF_PD_APDL_L2TISAR0);
+
+	return 0;
+}
+
+static const struct dev_pm_ops mtk_ccci_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(mtk_ccci_suspend, mtk_ccci_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, mtk_ccci_resume_noirq)
+};
 
 static const struct of_device_id mtk_ccci_of_match[] = {
 	{ .compatible = "mediatek,mt6878-ccci" },
@@ -2951,6 +3101,7 @@ static struct platform_driver mtk_ccci_driver = {
 		.name = "mtk-ccci",
 		.of_match_table = mtk_ccci_of_match,
 		.dev_groups = ccci_groups,
+		.pm = pm_sleep_ptr(&mtk_ccci_pm_ops),
 	},
 };
 module_platform_driver(mtk_ccci_driver);

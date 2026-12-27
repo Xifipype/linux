@@ -32,11 +32,52 @@ properties:
     description: Battery current sense resistor of the gauge.
     default: 1000
 
+  interrupts:
+    description:
+      Interrupt of the fuel gauge and of its battery voltage comparator. With
+      it, the gauge watches for an overload of the battery.
+    maxItems: 1
+
+  "#thermal-sensor-cells":
+    description:
+      The load of the battery as a temperature, to save power before the phone
+      turns off. 1 degree is a low battery voltage, 2 degrees are too high a
+      current, and 3 degrees are a critical battery voltage.
+    const: 0
+
+  mediatek,overcurrent-microamp:
+    description: Limit of the discharge current.
+    items:
+      - description: the current is too high above this
+      - description: and good again below this
+
+  mediatek,low-voltage-limits:
+    $ref: /schemas/types.yaml#/definitions/int32-matrix
+    description:
+      Limits of the battery voltage in millivolts for up to four ranges of the
+      battery temperature, warmest range first. The last range also holds for
+      lower temperatures.
+    minItems: 1
+    maxItems: 4
+    items:
+      items:
+        - description: lowest temperature of the range in degrees Celsius
+        - description: the voltage is low below this
+        - description: and good again above this
+        - description: the voltage is critical below this
+        - description: and only low again above this
+
 required:
   - compatible
   - io-channels
   - io-channel-names
   - monitored-battery
+
+dependencies:
+  interrupts:
+    - "#thermal-sensor-cells"
+    - mediatek,overcurrent-microamp
+    - mediatek,low-voltage-limits
 
 additionalProperties: false
 

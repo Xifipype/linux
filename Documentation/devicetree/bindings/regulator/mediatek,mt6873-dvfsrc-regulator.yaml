@@ -15,13 +15,17 @@ maintainers:
 
 properties:
   compatible:
-    enum:
-      - mediatek,mt6873-dvfsrc-regulator
-      - mediatek,mt6893-dvfsrc-regulator
-      - mediatek,mt8183-dvfsrc-regulator
-      - mediatek,mt8192-dvfsrc-regulator
-      - mediatek,mt8195-dvfsrc-regulator
-      - mediatek,mt8196-dvfsrc-regulator
+    oneOf:
+      - enum:
+          - mediatek,mt6873-dvfsrc-regulator
+          - mediatek,mt6893-dvfsrc-regulator
+          - mediatek,mt8183-dvfsrc-regulator
+          - mediatek,mt8192-dvfsrc-regulator
+          - mediatek,mt8195-dvfsrc-regulator
+          - mediatek,mt8196-dvfsrc-regulator
+      - items:
+          - const: mediatek,mt6878-dvfsrc-regulator
+          - const: mediatek,mt6873-dvfsrc-regulator
 
   dvfsrc-vcore:
     description: DVFSRC-controlled SoC Vcore regulator

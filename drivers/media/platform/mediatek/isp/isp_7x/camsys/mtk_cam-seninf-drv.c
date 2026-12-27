@@ -305,6 +305,9 @@ static int seninf_subscribe_event(struct v4l2_subdev *sd,
 	switch (sub->type) {
 	case V4L2_EVENT_CTRL:
 		return v4l2_ctrl_subdev_subscribe_event(sd, fh, sub);
+	case V4L2_EVENT_FRAME_SYNC:
+		/* sent by camsv, which gets the interrupt */
+		return v4l2_event_subscribe(fh, sub, 0, NULL);
 	default:
 		return -EINVAL;
 	}
@@ -461,7 +464,7 @@ static int mtk_cam_seninf_get_fmt(struct v4l2_subdev *sd,
 
 static int config_hw(struct seninf_ctx *ctx)
 {
-	int i, intf, skip_mux_ctrl;
+	int i, intf, skip_mux_ctrl, ret;
 	int hs_pol, vs_pol, vc_sel, dt_sel, dt_en;
 	struct seninf_vcinfo *vcinfo;
 	struct seninf_vc *vc;
@@ -474,7 +477,9 @@ static int config_hw(struct seninf_ctx *ctx)
 
 	mtk_cam_seninf_set_vc(ctx, intf, vcinfo);
 
-	mtk_cam_seninf_set_csi_mipi(ctx);
+	ret = mtk_cam_seninf_set_csi_mipi(ctx);
+	if (ret)
+		return ret;
 
 	/* should set false */
 	hs_pol = 0;
@@ -484,6 +489,15 @@ static int config_hw(struct seninf_ctx *ctx)
 		vc = &vcinfo->vc[i];
 
 		vc->cam = ctx->pad2cam[vc->out_pad];
+
+		/* another tag of the cam mux that has the image */
+		if (vc->feature == VC_PDAF_STATS) {
+			if (vc->cam != 0xff)
+				mtk_cam_seninf_set_cammux_tag(ctx, vc->cam,
+							      vc->vc, vc->dt,
+							      1, true);
+			continue;
+		}
 
 		/* a cam mux can only be fed by the muxes of its own range */
 		mux = NULL;
@@ -528,7 +542,7 @@ static int config_hw(struct seninf_ctx *ctx)
 			mtk_cam_seninf_set_cammux_vc(ctx, vc->cam,
 						     vc_sel, dt_sel,
 						     dt_en, dt_en);
-			/* CAMSV captures tag 0 */
+			/* CAMSV captures the image as tag 0 */
 			mtk_cam_seninf_set_cammux_tag(ctx, vc->cam, vc_sel,
 						      dt_sel, 0, true);
 			mtk_cam_seninf_set_cammux_src(ctx, vc->mux, vc->cam);

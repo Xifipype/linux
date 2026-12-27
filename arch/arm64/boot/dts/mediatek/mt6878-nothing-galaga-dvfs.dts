@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Nothing CMF Phone 2 Pro with DRAM and Vcore scaling. The other device tree
+ * leaves both as the bootloader has set them: highest Vcore, DDR3200.
+ */
+
+#include "mt6878-nothing-galaga.dts"
+#include <dt-bindings/interconnect/mediatek,mt8195.h>
+
+&dvfsrc {
+	status = "okay";
+};
+
+/* DRAM bandwidth that has to be there at least, see the drivers */
+&performance {
+	interconnects = <&emi_icc MASTER_MCUSYS &emi_icc SLAVE_DDR_EMI>;
+};
+
+&gpufreq {
+	interconnects = <&emi_icc MASTER_GPUSYS &emi_icc SLAVE_DDR_EMI>;
+};
+
+&ovl0_2l {
+	interconnects = <&emi_icc MASTER_HRT_MM_DISP &emi_icc SLAVE_HRT_DDR_EMI>;
+};
+
+&camsv4 {
+	interconnects = <&emi_icc MASTER_HRT_MM_CAM &emi_icc SLAVE_HRT_DDR_EMI>;
+};
+
+&venc {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+};

@@ -859,6 +859,33 @@ config CHARGER_BQ25980
 	  Say Y to enable support for the TI BQ25980, BQ25975 and BQ25960
 	  series of fast battery chargers.
 
+config CHARGER_SC8541
+	tristate "Southchip SC8541 and compatible charge pumps"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say Y to enable support for the Southchip SC8541, Nuvolta NU2115 and
+	  SG Micro SGM41606S 2:1 charge pumps, which charge a battery with half
+	  the voltage and twice the current of a programmable source.
+
+	  This driver can also be built as a module. If so, the module will be
+	  called sc8541_charger.
+
+config CHARGER_PPS
+	tristate "USB PD PPS fast charging of the CMF Phone 2 Pro"
+	depends on DRM || !DRM
+	depends on IIO
+	depends on OF
+	depends on THERMAL
+	help
+	  Say Y to charge the battery of the Nothing CMF Phone 2 Pro through its
+	  charge pump when a USB PD source with a programmable supply (PPS) is
+	  connected. This needs the drivers for the charge pump, the main
+	  charger, the fuel gauge and the Type-C port controller.
+
+	  This driver can also be built as a module. If so, the module will be
+	  called pps_charger.
+
 config CHARGER_BQ256XX
 	tristate "TI BQ256XX battery charger driver"
 	depends on I2C

@@ -10,7 +10,6 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
-#include <linux/math64.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
@@ -50,12 +49,13 @@
 
 #define GC16B3_DEFAULT_CLK_FREQ		(24 * HZ_PER_MHZ)
 #define GC16B3_MBUS_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
-#define GC16B3_DATA_LANES		4
-#define GC16B3_RGB_DEPTH		10
+/* three times the line length register, by the frame length, at 30 fps */
+#define GC16B3_PIXEL_RATE		(612 * HZ_PER_MHZ)
 #define GC16B3_SLEEP_US			(2 * USEC_PER_MSEC)
 
 static const s64 gc16b3_link_freq_menu_items[] = {
-	350400000ULL,
+	350400000ULL,	/* 24 MHz * 146 / 5 / 2 */
+	724800000ULL,	/* 24 MHz * 151 / 5 */
 };
 
 static const char *const gc16b3_supply_name[] = {
@@ -76,6 +76,7 @@ struct gc16b3_mode {
 	u32 hts;
 	u32 vts_def;
 	u32 vts_min;
+	u32 link_freq;	/* index into gc16b3_link_freq_menu_items */
 };
 
 struct gc16b3 {
@@ -1033,9 +1034,10 @@ static const struct gc16b3_mode gc16b3_modes[] = {
 			.num_of_regs = ARRAY_SIZE(mode_4640x3488),
 			.regs = mode_4640x3488,
 		},
-		.hts = 5508,
-		.vts_def = 3664,
-		.vts_min = 3664,
+		.hts = 5610,
+		.vts_def = 3600,
+		.vts_min = 3600,
+		.link_freq = 1,
 	},
 	{
 		.width = 2320,
@@ -1258,10 +1260,12 @@ static int gc16b3_set_format(struct v4l2_subdev *sd,
 		return 0;
 
 	gc16b3->cur_mode = mode;
+	__v4l2_ctrl_s_ctrl(gc16b3->link_freq, mode->link_freq);
 	__v4l2_ctrl_modify_range(gc16b3->vblank,
 				 mode->vts_min - mode->height,
 				 GC16B3_VTS_MAX - mode->height, 1,
 				 mode->vts_def - mode->height);
+	__v4l2_ctrl_s_ctrl(gc16b3->vblank, mode->vts_def - mode->height);
 	__v4l2_ctrl_modify_range(gc16b3->hblank,
 				 mode->hts - mode->width,
 				 mode->hts - mode->width, 1,
@@ -1284,6 +1288,7 @@ static int gc16b3_get_selection(struct v4l2_subdev *sd,
 		sel->r = *v4l2_subdev_state_get_crop(state, 0);
 		break;
 	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_NATIVE_SIZE:
 		sel->r.top = 0;
 		sel->r.left = 0;
 		sel->r.width = GC16B3_NATIVE_WIDTH;
@@ -1353,6 +1358,10 @@ static int gc16b3_parse_fwnode(struct gc16b3 *gc16b3)
 					       gc16b3_link_freq_menu_items,
 					       ARRAY_SIZE(gc16b3_link_freq_menu_items),
 					       &gc16b3->link_freq_bitmap);
+	if (!ret && gc16b3->link_freq_bitmap !=
+		    GENMASK(ARRAY_SIZE(gc16b3_link_freq_menu_items) - 1, 0))
+		ret = dev_err_probe(gc16b3->dev, -EINVAL,
+				    "both link frequencies are required\n");
 
 	v4l2_fwnode_endpoint_free(&bus_cfg);
 	fwnode_handle_put(endpoint);
@@ -1366,7 +1375,6 @@ static int gc16b3_init_controls(struct gc16b3 *gc16b3)
 	struct v4l2_fwnode_device_properties props;
 	const struct gc16b3_mode *mode = gc16b3->cur_mode;
 	s64 exposure_max, h_blank;
-	u64 pixel_rate;
 	int ret;
 
 	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 8);
@@ -1378,16 +1386,16 @@ static int gc16b3_init_controls(struct gc16b3 *gc16b3)
 
 	gc16b3->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &gc16b3_ctrl_ops,
 						   V4L2_CID_LINK_FREQ,
-						   __fls(gc16b3->link_freq_bitmap), 0,
+						   __fls(gc16b3->link_freq_bitmap),
+						   mode->link_freq,
 						   gc16b3_link_freq_menu_items);
 	if (gc16b3->link_freq)
 		gc16b3->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	pixel_rate = div_u64(gc16b3_link_freq_menu_items[0] * 2 * GC16B3_DATA_LANES,
-			     GC16B3_RGB_DEPTH);
 	gc16b3->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &gc16b3_ctrl_ops,
 						V4L2_CID_PIXEL_RATE, 0,
-						pixel_rate, 1, pixel_rate);
+						GC16B3_PIXEL_RATE, 1,
+						GC16B3_PIXEL_RATE);
 
 	gc16b3->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &gc16b3_ctrl_ops,
 					    V4L2_CID_VBLANK,
@@ -1489,7 +1497,7 @@ static int gc16b3_probe(struct i2c_client *client)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
 
-	gc16b3->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	gc16b3->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(gc16b3->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(gc16b3->reset_gpio),
 				     "failed to get reset gpio\n");

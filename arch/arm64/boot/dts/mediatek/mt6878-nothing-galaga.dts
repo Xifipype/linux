@@ -8,9 +8,12 @@
 /dts-v1/;
 #include "mt6878.dtsi"
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/iio/adc/mediatek,mt6363-auxadc.h>
+#include <dt-bindings/iio/adc/mediatek,mt6369-auxadc.h>
 #include <dt-bindings/iio/adc/mediatek,mt6375_adc.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/mfd/mt6375.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
@@ -19,6 +22,42 @@
 #include <dt-bindings/thermal/mediatek,lvts-thermal.h>
 #include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/usb/pd.h>
+
+/*
+ * The same kind of 100 kOhm thermistor sits all over the board: with 100 kOhm
+ * to 1.84 V at the MT6363, in millivolts, and at the MT6685, in ohms.
+ */
+#define BOARD_NTC_MILLIVOLTS \
+	<(-40000) 1799>, <(-37000) 1790>, <(-36000) 1786>, <(-35000) 1783>, \
+	<(-34000) 1779>, <(-33000) 1774>, <(-32000) 1770>, <(-28000) 1750>, \
+	<(-26000) 1738>, <(-22000) 1710>, <(-19000) 1685>, <(-16000) 1657>, \
+	<(-12000) 1613>, <(-7000) 1548>, <(-3000) 1488>, <2000 1403>, \
+	<7000 1308>, <15000 1140>, <29000 834>, <37000 674>, \
+	<43000 567>, <47000 503>, <52000 431>, <57000 368>, \
+	<61000 324>, <65000 285>, <69000 250>, <73000 220>, \
+	<77000 193>, <80000 175>, <82000 165>, <84000 154>, \
+	<85000 149>, <86000 145>, <87000 140>, <93000 116>, \
+	<94000 113>, <95000 109>, <97000 103>, <98000 99>, \
+	<100000 93>, <101000 91>, <103000 85>, <104000 83>, \
+	<105000 80>, <107000 76>, <108000 73>, <114000 61>, \
+	<115000 60>, <117000 56>, <118000 55>, <119000 53>, \
+	<120000 52>, <121000 50>, <122000 49>, <123000 47>, \
+	<125000 45>
+
+#define BOARD_NTC_OHMS \
+	<(-40000) 4429000>, <(-37000) 3576000>, <(-34000) 2901000>, <(-31000) 2364000>, \
+	<(-28000) 1934800>, <(-25000) 1590200>, <(-22000) 1311800>, <(-19000) 1086500>, \
+	<(-16000) 903260>, <(-13000) 753729>, <(-10000) 631200>, <(-7000) 530284>, \
+	<(-4000) 447045>, <(-1000) 378149>, <2000 320833>, <5000 273021>, \
+	<8000 233024>, <11000 199458>, <14000 171202>, <17000 147341>, \
+	<20000 127138>, <23000 109989>, <26000 95389>, <29000 82948>, \
+	<32000 72299>, <35000 63161>, <39000 52929>, <43000 44528>, \
+	<47000 37598>, <51000 31859>, <55000 27085>, <59000 23102>, \
+	<63000 19767>, <67000 16967>, <71000 14608>, <75000 12609>, \
+	<79000 10919>, <83000 9479>, <87000 8252>, <91000 7202>, \
+	<95000 6304>, <99000 5528>, <103000 4860>, <107000 4284>, \
+	<111000 3784>, <115000 3349>, <119000 2973>, <123000 2642>, \
+	<125000 2493>
 
 /* Replace mt6878.dtsi carveouts with Galaga's exact stock LK memory map */
 /delete-node/ &{/reserved-memory};
@@ -49,6 +88,29 @@
 		enable-active-high;
 	};
 
+	/* Under the display, on SPI1, which belongs to the TEE */
+	fingerprint {
+		compatible = "goodix,gw9598";
+		clocks = <&pericfg_ao CLK_PERAOP_SPI1_B>;
+		interrupts-extended = <&pio 18 IRQ_TYPE_EDGE_RISING>;
+		reset-gpios = <&pio 31 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&mt6369_vfp>;
+		pinctrl-names = "default", "active";
+		pinctrl-0 = <&fp_pins_off>;
+		pinctrl-1 = <&fp_pins_on>;
+		assigned-clocks = <&topckgen CLK_TOP_SPI1_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_MAINPLL_D6_D2>;
+	};
+
+	cam_tele_avdd: regulator-cam-tele-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_tele_avdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 129 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
 	chosen {
 		bootargs = "clk_ignore_unused console=tty0 console=ttyS0,921600 loglevel=4 printk.devkmsg=on cma=256M";
 		stdout-path = "serial0:921600n8";
@@ -61,7 +123,7 @@
 		compatible = "mediatek,mt6878-mt6369-sound";
 		mediatek,platform = <&afe>;
 		mediatek,audio-codec = <&mt6369_codec>;
-		mediatek,speaker-codec = <&tfa9873>;
+		mediatek,speaker-codec = <&tfa9873>, <&rt5512>;
 	};
 
 	/* Connectivity subsystem (WiFi/BT/GPS) with MT6631 A-die */
@@ -95,10 +157,14 @@
 	bluetooth@18800000 {
 		compatible = "mediatek,mt6878-bluetooth";
 		reg = <0x0 0x18000000 0x0 0x61000>,
-		      <0x0 0x18800000 0x0 0x21000>;
-		reg-names = "conn", "bgf";
-		interrupts = <GIC_SPI 693 IRQ_TYPE_LEVEL_HIGH 0>;
+		      <0x0 0x18800000 0x0 0x21000>,
+		      <0x0 0x18830000 0x0 0x2000>,
+		      <0x0 0x18840000 0x0 0x20000>;
+		reg-names = "conn", "bgf", "sco", "sco-sram";
+		interrupts = <GIC_SPI 693 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 130 IRQ_TYPE_LEVEL_HIGH 0>;
 		mediatek,connsys = <&consys>;
+		mediatek,infracfg = <&infracfg_ao>;
 		/* Locally-administered default BD address (little-endian) */
 		local-bd-address = [42 61 6c 61 67 02];
 	};
@@ -106,8 +172,10 @@
 	gnss: gps@18c00000 {
 		compatible = "mediatek,mt6878-gps";
 		reg = <0x0 0x18c00000 0x0 0x100000>,
-		      <0x0 0x18000000 0x0 0x100000>;
-		reg-names = "conn_gps", "conn_infra";
+		      <0x0 0x18000000 0x0 0x100000>,
+		      <0x0 0x1c000000 0x0 0x4>,
+		      <0x0 0x1c013060 0x0 0x4>;
+		reg-names = "conn_gps", "conn_infra", "md_status", "tia2_rc_sel";
 		interrupts = <GIC_SPI 379 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 380 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 381 IRQ_TYPE_LEVEL_HIGH 0>,
@@ -557,6 +625,293 @@
 				};
 			};
 		};
+
+		/* The load of the battery: 1 low, 2 high current, 3 almost empty */
+		brownout-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&mt6375_gauge>;
+
+			trips {
+				brownout_low: trip-low {
+					temperature = <1000>;
+					hysteresis = <500>;
+					type = "passive";
+				};
+
+				brownout_current: trip-current {
+					temperature = <2000>;
+					hysteresis = <500>;
+					type = "passive";
+				};
+
+				brownout_critical: trip-critical {
+					temperature = <3000>;
+					hysteresis = <500>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&brownout_low>;
+					cooling-device = <&cpu_little_brownout 1 1>,
+							 <&cpu_big_brownout 1 1>,
+							 <&gpu_brownout 1 1>;
+				};
+
+				map1 {
+					trip = <&brownout_current>;
+					cooling-device = <&cpu_little_brownout 2 2>,
+							 <&cpu_big_brownout 2 2>;
+				};
+
+				map2 {
+					trip = <&brownout_critical>;
+					cooling-device = <&gpu_brownout 2 2>;
+				};
+			};
+		};
+
+		usb-port-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&usb_port_ntc>;
+
+			trips {
+				usb_port_hot: trip-hot {
+					temperature = <53000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&usb_port_hot>;
+					cooling-device = <&mt6375_charger 5 5>;
+				};
+			};
+		};
+
+		board-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&board_ntc>;
+		};
+
+		flash-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&flash_ntc>;
+		};
+
+		wifi-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&wifi_ntc>;
+		};
+
+		camera-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&camera_ntc>;
+		};
+
+		usb-board-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&usb_board_ntc>;
+		};
+
+		charger-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&charger_ntc>;
+		};
+
+		ltepa-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&ltepa_ntc>;
+		};
+
+		nrpa-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&nrpa_ntc>;
+		};
+
+		ap-ntc-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&ap_ntc>;
+
+			trips {
+				ap_ntc_warm: trip-warm {
+					temperature = <56000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				ap_ntc_hot: trip-hot {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&ap_ntc_warm>;
+					cooling-device = <&cpu_big_limit 3 3>;
+				};
+
+				map1 {
+					trip = <&ap_ntc_hot>;
+					cooling-device = <&cpu_big_limit 4 4>;
+				};
+			};
+		};
+
+		skin-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <5000>;
+			thermal-sensors = <&skin>;
+
+			trips {
+				skin_37: trip-37 {
+					temperature = <37000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_39: trip-39 {
+					temperature = <39000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_39_charger: trip-39-charger {
+					temperature = <39000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_41: trip-41 {
+					temperature = <41000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_43: trip-43 {
+					temperature = <43000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_45: trip-45 {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_47: trip-47 {
+					temperature = <47000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_48: trip-48 {
+					temperature = <48000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_50: trip-50 {
+					temperature = <50000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <63000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&skin_39>;
+					cooling-device = <&cpu_little_limit 1 1>;
+				};
+
+				map1 {
+					trip = <&skin_41>;
+					cooling-device = <&cpu_little_limit 2 2>,
+							 <&cpu_big_limit 1 1>;
+				};
+
+				map2 {
+					trip = <&skin_43>;
+					cooling-device = <&cpu_little_limit 3 3>;
+				};
+
+				map3 {
+					trip = <&skin_45>;
+					cooling-device = <&cpu_big_limit 2 2>;
+				};
+
+				map4 {
+					trip = <&skin_48>;
+					cooling-device = <&cpu_little_limit 4 4>,
+							 <&cpu_big_limit 3 3>;
+				};
+
+				map5 {
+					trip = <&skin_50>;
+					cooling-device = <&cpu_little_limit 5 5>,
+							 <&cpu_big_limit 4 4>,
+							 <&gpu_limit 1 1>;
+				};
+
+				map6 {
+					trip = <&skin_37>;
+					cooling-device = <&mt6375_charger 1 1>;
+				};
+
+				map7 {
+					trip = <&skin_39_charger>;
+					cooling-device = <&mt6375_charger 2 2>;
+				};
+
+				map8 {
+					trip = <&skin_41>;
+					cooling-device = <&mt6375_charger 3 3>;
+				};
+
+				map9 {
+					trip = <&skin_50>;
+					cooling-device = <&mt6375_charger 4 4>;
+				};
+
+				map10 {
+					trip = <&skin_43>;
+					cooling-device = <&panel 5 5>;
+				};
+
+				map11 {
+					trip = <&skin_45>;
+					cooling-device = <&panel 6 6>;
+				};
+
+				map12 {
+					trip = <&skin_47>;
+					cooling-device = <&panel 10 10>;
+				};
+			};
+		};
 	};
 
 	battery_ntc: thermistor {
@@ -567,6 +922,164 @@
 		pulldown-ohm = <0>;
 		#thermal-sensor-cells = <0>;
 	};
+
+	usb_port_ntc: thermistor-usb-port {
+		compatible = "murata,ncp15xh103";
+		io-channels = <&mt6375_adc MT6375_ADC_TS>;
+		pullup-uv = <1800000>;
+		pullup-ohm = <3900>;
+		pulldown-ohm = <0>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	board_ntc: thermistor-board {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN1>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	flash_ntc: thermistor-flash {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN2>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	wifi_ntc: thermistor-wifi {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN3>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	camera_ntc: thermistor-camera {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN4>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	usb_board_ntc: thermistor-usb-board {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN5>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	charger_ntc: thermistor-charger {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&mt6363_adc MT6363_AUXADC_VIN7>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_MILLIVOLTS;
+	};
+
+	ap_ntc: thermistor-ap-ntc {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&tia 2>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_OHMS;
+	};
+
+	ltepa_ntc: thermistor-ltepa {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&tia 3>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_OHMS;
+	};
+
+	nrpa_ntc: thermistor-nrpa {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&tia 4>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = BOARD_NTC_OHMS;
+	};
+
+	skin: skin {
+		compatible = "nothing,galaga-skin-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&board_ntc>, <&wifi_ntc>, <&camera_ntc>,
+			      <&charger_ntc>, <&ap_ntc>, <&nrpa_ntc>;
+		io-channel-names = "board", "wifi", "camera",
+				   "charger", "ap", "nrpa";
+	};
+
+	cpu_little_limit: cpu-little-limit {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu0>;
+		limits-hz = <1900000000 1800000000 1600000000 1400000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	cpu_big_limit: cpu-big-limit {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu4>;
+		limits-hz = <2300000000 2000000000 1700000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	gpu_limit: gpu-limit {
+		compatible = "frequency-limit-cooling";
+		device = <&gpu>;
+		limits-hz = <700000000>;
+		#cooling-cells = <2>;
+	};
+
+	cpu_little_brownout: cpu-little-brownout {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu0>;
+		limits-hz = <1200000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	cpu_big_brownout: cpu-big-brownout {
+		compatible = "frequency-limit-cooling";
+		device = <&cpu4>;
+		limits-hz = <1700000000 900000000>;
+		#cooling-cells = <2>;
+	};
+
+	gpu_brownout: gpu-brownout {
+		compatible = "frequency-limit-cooling";
+		device = <&gpu>;
+		limits-hz = <700000000 300000000>;
+		#cooling-cells = <2>;
+	};
+
+	pps-charger {
+		compatible = "nothing,galaga-pps-charger";
+		charge-pumps = <&sc8541>, <&nu2115>, <&sgm41606s>;
+		main-charger = <&mt6375_charger>;
+		fuel-gauge = <&mt6375_gauge>;
+		usb-source = <&mt6375_tcpc>;
+		io-channels = <&mt6375_adc MT6375_ADC_VSYS>,
+			      <&mt6375_adc MT6375_ADC_CHGVIN>;
+		io-channel-names = "vsys", "vbus";
+		panel = <&panel>;
+		vbus-short-gpios = <&pio 152 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&mipi_tx0 {
+	drive-strength-microamp = <4200>;
 };
 
 &mmc1 {
@@ -590,6 +1103,37 @@
 };
 
 &pio {
+	/* Do not feed the fingerprint sensor through its SPI lines */
+	fp_pins_off: fp-off-pins {
+		pins-spi {
+			pinmux = <PINMUX_GPIO60__FUNC_GPIO60>,
+				 <PINMUX_GPIO61__FUNC_GPIO61>,
+				 <PINMUX_GPIO62__FUNC_GPIO62>,
+				 <PINMUX_GPIO63__FUNC_GPIO63>;
+			output-low;
+		};
+	};
+
+	fp_pins_on: fp-on-pins {
+		pins-clk {
+			pinmux = <PINMUX_GPIO60__FUNC_SPI1_CLK>;
+			bias-pull-up;
+			drive-strength = <8>;
+		};
+
+		pins-cs-miso {
+			pinmux = <PINMUX_GPIO61__FUNC_SPI1_CSB>,
+				 <PINMUX_GPIO63__FUNC_SPI1_MI>;
+			bias-pull-up;
+		};
+
+		pins-mosi {
+			pinmux = <PINMUX_GPIO62__FUNC_SPI1_MO>;
+			bias-pull-down;
+			drive-strength = <4>;
+		};
+	};
+
 	/* MT6631 D-die <-> A-die interface (GPIO172..180) */
 	conn_pins_default: conn-default-pins {
 		pins-conn {
@@ -677,6 +1221,34 @@
 		};
 	};
 
+	cam_uw_mclk_pins: cam-uw-mclk-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO94__FUNC_CMMCLK2>;
+			drive-strength = <4>;
+		};
+	};
+
+	cam_tele_mclk_pins: cam-tele-mclk-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO95__FUNC_CMMCLK3>;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c7_pins_default: i2c7-default-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO139__FUNC_SCL7>,
+				 <PINMUX_GPIO140__FUNC_SDA7>;
+		};
+	};
+
+	i2c9_pins_default: i2c9-default-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO143__FUNC_SCL9>,
+				 <PINMUX_GPIO144__FUNC_SDA9>;
+		};
+	};
+
 	spi3_pins_default: spi3-default-pins {
 		pins-spi {
 			pinmux = <PINMUX_GPIO68__FUNC_SPI3_CLK>,
@@ -713,6 +1285,25 @@
 		pins-i2c {
 			pinmux = <PINMUX_GPIO125__FUNC_SCL0>,
 				 <PINMUX_GPIO126__FUNC_SDA0>;
+		};
+	};
+
+	nfc_pins_default: nfc-default-pins {
+		pins-irq {
+			pinmux = <PINMUX_GPIO2__FUNC_GPIO2>;
+			input-enable;
+			bias-pull-down;
+		};
+
+		pins-enable {
+			pinmux = <PINMUX_GPIO40__FUNC_GPIO40>;
+			bias-pull-down;
+		};
+
+		/* Clock request, most likely from the controller */
+		pins-clk-req {
+			pinmux = <PINMUX_GPIO151__FUNC_SRCLKENAI0>;
+			bias-pull-down;
 		};
 	};
 
@@ -798,7 +1389,8 @@
 		pins {
 			pinmux = <PINMUX_GPIO42__FUNC_GPIO42>,
 				 <PINMUX_GPIO43__FUNC_GPIO43>,
-				 <PINMUX_GPIO44__FUNC_GPIO44>;
+				 <PINMUX_GPIO44__FUNC_GPIO44>,
+				 <PINMUX_GPIO45__FUNC_GPIO45>;
 			input-enable;
 			bias-pull-down;
 		};
@@ -808,7 +1400,9 @@
 		pins {
 			pinmux = <PINMUX_GPIO42__FUNC_I2SIN4_BCK>,
 				 <PINMUX_GPIO43__FUNC_I2SIN4_LRCK>,
-				 <PINMUX_GPIO44__FUNC_I2SOUT4_DATA0>;
+				 <PINMUX_GPIO44__FUNC_I2SOUT4_DATA0>,
+				 <PINMUX_GPIO45__FUNC_I2SIN4_DATA0>;
+			input-schmitt-enable;
 			bias-disable;
 		};
 	};
@@ -869,6 +1463,12 @@
 			key-volume-up {
 				linux,keycodes = <KEY_VOLUMEUP>;
 			};
+		};
+
+		mt6363_adc: adc@1000 {
+			compatible = "mediatek,mt6363-auxadc";
+			reg = <0x1000>;
+			#io-channel-cells = <1>;
 		};
 
 		regulators@30 {
@@ -933,9 +1533,27 @@
 	mt6369: pmic@5 {
 		compatible = "mediatek,mt6369";
 		reg = <0x5 SPMI_USID>;
+		interrupts = <5 0 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+
+		mt6369_adc: adc {
+			compatible = "mediatek,mt6369-auxadc";
+			#io-channel-cells = <1>;
+		};
 
 		mt6369_codec: codec {
 			compatible = "mediatek,mt6369-sound";
+			interrupts = <57 IRQ_TYPE_LEVEL_HIGH>;
+			io-channels = <&mt6369_adc MT6369_AUXADC_ACCDET>;
+			io-channel-names = "accdet";
+			mode-switch;
+
+			port {
+				codec_headset: endpoint {
+					remote-endpoint = <&con_headset>;
+				};
+			};
 		};
 
 		regulators {
@@ -978,6 +1596,12 @@
 				regulator-min-microvolt = <3300000>;
 				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
+			};
+
+			mt6369_vfp: vfp {
+				regulator-name = "mt6369_vfp";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
 			};
 		};
 	};
@@ -1029,6 +1653,17 @@
 	pinctrl-0 = <&i2c0_pins_default>;
 	status = "okay";
 
+	/* The model for Japan has an NXP SN220 here */
+	nfc@28 {
+		compatible = "tms,thn31";
+		reg = <0x28>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_pins_default>;
+		enable-gpios = <&pio 40 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&pio>;
+		interrupts = <2 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	haptic@5f {
 		compatible = "richtek,rt6010";
 		reg = <0x5f>;
@@ -1036,9 +1671,8 @@
 		pinctrl-0 = <&haptic_pins_default>;
 		enable-gpios = <&pio 38 GPIO_ACTIVE_HIGH>;
 		interrupt-parent = <&pio>;
-		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
-		richtek,boost-cfg3 = <0x0a>;
-		richtek,lra-f0 = <871>;
+		interrupts = <9 IRQ_TYPE_LEVEL_LOW>;
+		richtek,resonant-freq-hz = <210>;
 	};
 };
 
@@ -1048,7 +1682,7 @@
 	status = "okay";
 
 	typec-mux@42 {
-		compatible = "fcs,fsa4480";
+		compatible = "halomicro,hl5280", "fcs,fsa4480";
 		reg = <0x42>;
 		mode-switch;
 		orientation-switch;
@@ -1068,12 +1702,12 @@
 		regulators {
 			ldo_dvdd_front: ldo1 {
 				regulator-name = "cam-dvdd-front";
-				regulator-min-microvolt = <1000000>;
+				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <1200000>;
 			};
 			ldo_dvdd_uw: ldo2 {
 				regulator-name = "cam-dvdd-uw";
-				regulator-min-microvolt = <1000000>;
+				regulator-min-microvolt = <1230000>;
 				regulator-max-microvolt = <1230000>;
 			};
 			ldo_avdd_front: ldo3 {
@@ -1101,14 +1735,36 @@
 	tfa9873: amplifier@34 {
 		compatible = "nxp,tfa9873";
 		reg = <0x34>;
+		interrupts-extended = <&pio 41 IRQ_TYPE_EDGE_FALLING>;
 		#sound-dai-cells = <0>;
 		reset-gpios = <&pio 195 GPIO_ACTIVE_HIGH>;
 	};
 
-	flash: led-controller@63 {
-		compatible = "mediatek,sgm37864", "mediatek,ocp81375";
+	/* Alternative to the TFA9873, only one of them is fitted */
+	rt5512: amplifier@5c {
+		compatible = "richtek,rt5512";
+		reg = <0x5c>;
+		#sound-dai-cells = <0>;
+	};
+
+	led-controller@63 {
+		/* SGM37864 or OCP81375, told apart by the chip id */
+		compatible = "sgmicro,sgm37864";
 		reg = <0x63>;
-		hwen-gpios = <&pio 39 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&pio 39 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@0 {
+			reg = <0>;
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			/* a gentle torch, the stock camera HAL goes up to 351 mA */
+			led-max-microamp = <50700>;
+			/* highest current of the stock camera HAL */
+			flash-max-microamp = <1138000>;
+			flash-max-timeout-us = <280000>;
+		};
 	};
 };
 
@@ -1127,13 +1783,15 @@
 			#io-channel-cells = <1>;
 		};
 
-		charger {
+		mt6375_charger: charger {
 			compatible = "mediatek,mt6375-charger";
 			interrupts = <MT6375_FL_PWR_RDY>,
 				     <MT6375_FL_DETACH>,
 				     <MT6375_FL_BC12_DN>;
 			interrupt-names = "attach", "detach", "bc12_done";
 			monitored-battery = <&battery>;
+			#cooling-cells = <2>;
+			cooling-charge-current-microamp = <2000000 1000000 500000 0>;
 
 			mt6375_otg_vbus: usb-otg-vbus-regulator {
 				regulator-name = "mt6375-usb-otg-vbus";
@@ -1144,21 +1802,22 @@
 			};
 		};
 
-		gauge {
+		mt6375_gauge: gauge {
 			compatible = "mediatek,mt6375-gauge";
 			io-channels = <&mt6375_adc MT6375_ADC_VBAT>;
 			io-channel-names = "vbat";
 			monitored-battery = <&battery>;
-			/*
-			 * Stock Galaga uses a 2 mOhm sense resistor with LK
-			 * gain-error calibration (default_r_fg == r_fg_value == 20,
-			 * scale = 1.0). Setting 1000 uOhm keeps scale = 1.0 in
-			 * mt6375-gauge.c so current & coulomb counter aren't halved.
-			 */
-			shunt-resistor-micro-ohms = <1000>;
+			shunt-resistor-micro-ohms = <2000>;
+			interrupts = <MT6375_GM30_EVT>;
+			#thermal-sensor-cells = <0>;
+			mediatek,overcurrent-microamp = <8000000 7000000>;
+			mediatek,low-voltage-limits =
+				<10 3100 3550 2900 3100>,
+				<0 3400 4400 3100 3400>,
+				<(-40) 4900 5000 4400 4900>;
 		};
 
-		tcpc {
+		mt6375_tcpc: tcpc {
 			compatible = "mediatek,mt6375-tcpc";
 			interrupts = <MT6375_PD_EVT>;
 
@@ -1169,9 +1828,11 @@
 				data-role = "dual";
 				try-power-role = "sink";
 				typec-power-opmode = "default";
+				accessory-mode-audio;
 				op-sink-microwatt = <5000000>;
 				sink-pdos = <PDO_FIXED(5000, 3000,
-						       PDO_FIXED_USB_COMM)>;
+						       PDO_FIXED_USB_COMM)
+					     PDO_PPS_APDO(5000, 11000, 3000)>;
 				source-pdos = <PDO_FIXED(5000, 500,
 							 PDO_FIXED_USB_COMM |
 							 PDO_FIXED_DATA_SWAP)>;
@@ -1189,8 +1850,18 @@
 
 					port@2 {
 						reg = <2>;
-						con_sbu: endpoint {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						con_sbu: endpoint@0 {
+							reg = <0>;
 							remote-endpoint = <&fsa4480_mux>;
+						};
+
+						/* after the switch has connected it */
+						con_headset: endpoint@1 {
+							reg = <1>;
+							remote-endpoint = <&codec_headset>;
 						};
 					};
 				};
@@ -1219,6 +1890,13 @@
 		reg = <0x13ff0000 0x1000>;
 		interrupts = <GIC_SPI 277 IRQ_TYPE_LEVEL_HIGH 0>;
 		#thermal-sensor-cells = <1>;
+	};
+
+	/* The MT6685 measures these thermistors, and the SoC fetches the values */
+	tia: adc@1c013120 {
+		compatible = "mediatek,mt6878-tia";
+		reg = <0x1c013120 0x14>;
+		#io-channel-cells = <1>;
 	};
 
 	scp: scp@1c400000 {
@@ -1279,6 +1957,7 @@
 		touchscreen-size-x = <1080>;
 		touchscreen-size-y = <2392>;
 		focaltech,max-touch-number = <10>;
+		panel = <&panel>;
 	};
 };
 
@@ -1319,18 +1998,16 @@
 	/delete-property/ mediatek,gce-events;
 	pinctrl-names = "default";
 	pinctrl-0 = <&display_pins>;
-	mediatek,data-rate = <884000000>;
-	mediatek,phy-timcon = <0x0d0c080a 0x0f320f28 0x0e1d0100 0x000e0e08>;
-	mediatek,video-timing-wc = <0x008 0x070 0x038>;
 
+	/* U-Boot sets the compatible of the panel the stock bootloader found */
 	panel: panel@0 {
 		compatible = "raydium,rm69220-boe";
 		reg = <0>;
-		reset-gpios = <&pio 90 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 90 GPIO_ACTIVE_LOW>;
 		vddi-en-gpios = <&pio 32 GPIO_ACTIVE_HIGH>;
 		dvdd-en-gpios = <&pio 193 GPIO_ACTIVE_HIGH>;
 		vci-en-gpios = <&pio 194 GPIO_ACTIVE_HIGH>;
-		raydium,refresh-rate = <120>;
+		#cooling-cells = <2>;
 
 		port {
 			panel_in: endpoint {
@@ -1350,6 +2027,8 @@
  * Cameras:
  * - Main 50MP S5KGN9 (C-PHY, 3 trios) on I2C8 @ 0x2d -> seninf_csi1
  * - Front 16MP GC16B3 (D-PHY, 4 lanes) on I2C4 @ 0x10 -> seninf_csi0
+ * - Ultrawide 8MP GC08A8 (D-PHY, 4 lanes) on I2C7 @ 0x31 -> seninf_csi2
+ * - Telephoto 50MP OV50D40 (D-PHY, 4 lanes) on I2C9 @ 0x36 -> seninf_csi3
  */
 &i2c11 {
 	#address-cells = <1>;
@@ -1365,12 +2044,12 @@
 		regulators {
 			ldo_dvdd_m: ldo1 {
 				regulator-name = "cam-dvdd-main";
-				regulator-min-microvolt = <1000000>;
-				regulator-max-microvolt = <1200000>;
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1050000>;
 			};
 			ldo_dvdd_tele: ldo2 {
 				regulator-name = "cam-dvdd-tele";
-				regulator-min-microvolt = <1000000>;
+				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <1200000>;
 			};
 			ldo_avdd_m: ldo3 {
@@ -1385,6 +2064,25 @@
 			};
 		};
 	};
+
+	/* One of these charge pumps is fitted */
+	sgm41606s: charger@65 {
+		compatible = "sgmicro,sgm41606s";
+		reg = <0x65>;
+		interrupts-extended = <&pio 12 IRQ_TYPE_EDGE_FALLING>;
+	};
+
+	sc8541: charger@6a {
+		compatible = "southchip,sc8541";
+		reg = <0x6a>;
+		interrupts-extended = <&pio 12 IRQ_TYPE_EDGE_FALLING>;
+	};
+
+	nu2115: charger@6d {
+		compatible = "nuvolta,nu2115";
+		reg = <0x6d>;
+		interrupts-extended = <&pio 12 IRQ_TYPE_EDGE_FALLING>;
+	};
 };
 
 &i2c8 {
@@ -1392,6 +2090,12 @@
 	#size-cells = <0>;
 	clock-frequency = <1000000>;
 	status = "okay";
+
+	cam_main_focus: lens@c {
+		compatible = "mediatek,pd9302a";
+		reg = <0x0c>;
+		vdd-supply = <&ldo_afvdd_m_tele>;
+	};
 
 	camera@2d {
 		compatible = "samsung,s5kgn9";
@@ -1406,6 +2110,7 @@
 		dvdd-supply = <&ldo_dvdd_m>;
 		dovdd-supply = <&camera_common_dovdd>;
 		afvdd-supply = <&ldo_afvdd_m_tele>;
+		lens-focus = <&cam_main_focus>;
 		orientation = <1>;
 		rotation = <90>;
 
@@ -1414,9 +2119,16 @@
 				remote-endpoint = <&seninf_csi1_in>;
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
 				data-lanes = <1 2 3>;
-				link-frequencies = /bits/ 64 <1920000000>;
+				link-frequencies = /bits/ 64 <957600000 965580000 742140000>;
 			};
 		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
 	};
 };
 
@@ -1445,9 +2157,104 @@
 			gc16b3_out: endpoint {
 				remote-endpoint = <&seninf_csi0_in>;
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <350400000>;
+				link-frequencies = /bits/ 64 <350400000 724800000>;
 			};
 		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
+	};
+};
+
+&i2c7 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <1000000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c7_pins_default>;
+	status = "okay";
+
+	camera@31 {
+		compatible = "galaxycore,gc08a8";
+		reg = <0x31>;
+		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UVPLL192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_uw_mclk_pins>;
+		reset-gpios = <&pio 26 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&ldo_avdd_uw>;
+		dovdd-supply = <&camera_common_dovdd>;
+		dvdd-supply = <&ldo_dvdd_uw>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			cam_uw_out: endpoint {
+				remote-endpoint = <&seninf_csi2_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <336000000>;
+			};
+		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
+	};
+};
+
+&i2c9 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <1000000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c9_pins_default>;
+	status = "okay";
+
+	cam_tele_focus: lens@c {
+		compatible = "mediatek,cn3968";
+		reg = <0x0c>;
+		vdd-supply = <&ldo_afvdd_m_tele>;
+	};
+
+	camera@36 {
+		compatible = "ovti,ov50d40";
+		reg = <0x36>;
+		clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UVPLL192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_tele_mclk_pins>;
+		reset-gpios = <&pio 27 GPIO_ACTIVE_LOW>;
+		afvdd-supply = <&ldo_afvdd_m_tele>;
+		avdd-supply = <&cam_tele_avdd>;
+		dovdd-supply = <&camera_common_dovdd>;
+		dvdd-supply = <&ldo_dvdd_tele>;
+		lens-focus = <&cam_tele_focus>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			cam_tele_out: endpoint {
+				remote-endpoint = <&seninf_csi3_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <951000000 675000000>;
+			};
+		};
+	};
+
+	eeprom@58 {
+		compatible = "atmel,24c128";
+		reg = <0x58>;
+		read-only;
+		vcc-supply = <&camera_common_dovdd>;
 	};
 };
 
@@ -1481,9 +2288,40 @@
 			};
 		};
 	};
+
+	seninf_csi2: csi-port-2 {
+		compatible = "mediatek,mt6878-seninf";
+		csi-port = "2";
+		hs-trail-parameter = <85>;
+		nvmem-cells = <&csi_efuse2>;
+		nvmem-cell-names = "csi-efuse";
+
+		port {
+			seninf_csi2_in: endpoint {
+				remote-endpoint = <&cam_uw_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
+
+	seninf_csi3: csi-port-3 {
+		compatible = "mediatek,mt6878-seninf";
+		csi-port = "3";
+		hs-trail-parameter = <98>;
+		nvmem-cells = <&csi_efuse3>;
+		nvmem-cell-names = "csi-efuse";
+
+		port {
+			seninf_csi3_in: endpoint {
+				remote-endpoint = <&cam_tele_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
 };
 
 &camsv4 {
-	mediatek,seninf = <&seninf_csi0>, <&seninf_csi1>;
+	mediatek,seninf = <&seninf_csi0>, <&seninf_csi1>,
+			  <&seninf_csi2>, <&seninf_csi3>;
 	status = "okay";
 };
