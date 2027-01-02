@@ -1453,6 +1453,15 @@
 
 &seninf {
 	status = "okay";
+	/* 499 MHz (UNIVPLL_D5) for 50MP S5KGN9 C-PHY 1.31 Gpix/s (312 MHz overruns FIFO) */
+	assigned-clocks = <&topckgen CLK_TOP_SENINF_SEL>,
+			  <&topckgen CLK_TOP_SENINF1_SEL>,
+			  <&topckgen CLK_TOP_SENINF2_SEL>,
+			  <&topckgen CLK_TOP_SENINF3_SEL>;
+	assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D5>,
+				 <&topckgen CLK_TOP_UNIVPLL_D5>,
+				 <&topckgen CLK_TOP_UNIVPLL_D5>,
+				 <&topckgen CLK_TOP_UNIVPLL_D5>;
 
 	seninf_csi0: csi-port-0 {
 		compatible = "mediatek,mt6878-seninf";
@@ -1485,5 +1494,7 @@
 
 &camsv4 {
 	mediatek,seninf = <&seninf_csi0>, <&seninf_csi1>;
+	assigned-clocks = <&topckgen CLK_TOP_CAM_SEL>;
+	assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D4>;
 	status = "okay";
 };

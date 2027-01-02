@@ -451,8 +451,8 @@ static irqreturn_t camsv_irq_sof(int irq, void *data)
 	/* the shadowed address has just been loaded */
 	if (sv->pending) {
 		if (sv->active) {
-			/* no frame done for the previous buffer: requeue it */
-			list_add(&sv->active->list, &sv->queued);
+			/* no frame done for the previous buffer: requeue at tail to preserve order */
+			list_add_tail(&sv->active->list, &sv->queued);
 		}
 		sv->active = sv->pending;
 		sv->pending = NULL;
@@ -552,7 +552,12 @@ static void camsv_buf_queue(struct vb2_buffer *vb)
 	unsigned long flags;
 
 	spin_lock_irqsave(&sv->buf_lock, flags);
-	list_add_tail(&buf->list, &sv->queued);
+	if (sv->streaming && !sv->pending) {
+		sv->pending = buf;
+		camsv_set_addr(sv, buf);
+	} else {
+		list_add_tail(&buf->list, &sv->queued);
+	}
 	spin_unlock_irqrestore(&sv->buf_lock, flags);
 }
 
